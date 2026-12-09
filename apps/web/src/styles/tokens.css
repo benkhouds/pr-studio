@@ -1,0 +1,166 @@
+:root {
+  --font-sans: 'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Oxygen, sans-serif;
+  --font-mono: 'JetBrains Mono', 'SFMono-Regular', ui-monospace, Menlo, Monaco, Consolas, monospace;
+
+  /* Light theme — clean GitLab + Notion aesthetic */
+  --bg-canvas: #ffffff;
+  --bg-subtle: #f6f8fa;
+  --bg-elevated: #ffffff;
+  --bg-hover: #eef2f6;
+  --bg-active: #e7f0fd;
+  --bg-topbar: #fbfcfd;
+  --bg-code: #ffffff;
+  --bg-gutter: #f6f8fa;
+
+  --border-subtle: #e5e9f0;
+  --border-default: #d0d7de;
+  --border-strong: #9aa5b4;
+
+  --text-primary: #1f2328;
+  --text-secondary: #57606a;
+  --text-muted: #6e7781;
+  --text-inverse: #ffffff;
+
+  --accent: #2563eb;
+  --accent-hover: #1d4ed8;
+  --accent-soft: rgba(37, 99, 235, 0.1);
+  --accent-border: rgba(37, 99, 235, 0.35);
+
+  --status-open-bg: #dafbe1;
+  --status-open-fg: #116329;
+  --status-merged-bg: #fbefff;
+  --status-merged-fg: #6639ba;
+  --status-closed-bg: #ffebe9;
+  --status-closed-fg: #cf222e;
+  --status-draft-bg: #eaeef2;
+  --status-draft-fg: #57606a;
+
+  --warning-bg: #fff8c5;
+  --warning-border: #d4a72c;
+  --warning-fg: #6a4c00;
+
+  --danger-bg: #ffebe9;
+  --danger-border: #ff8182;
+  --danger-fg: #a40e26;
+  --danger: var(--danger-fg);
+
+  --warning: var(--warning-fg);
+
+  --success-bg: #dafbe1;
+  --success-border: #4ac26b;
+  --success-fg: #116329;
+  --success: var(--success-fg);
+
+  /* Accessible red/green diff tokens */
+  --diff-add-bg: #e6ffec;
+  --diff-add-gutter: #ccffd8;
+  --diff-add-word: #abf2bc;
+  --diff-add-fg: #116329;
+
+  --diff-del-bg: #ffebe9;
+  --diff-del-gutter: #ffd7d5;
+  --diff-del-word: #ffaba8;
+  --diff-del-fg: #a40e26;
+
+  --diff-empty-bg: #f6f8fa;
+  --diff-hunk-bg: #ddf4ff;
+  --diff-hunk-fg: #0969da;
+  --diff-cite-bg: rgba(245, 158, 11, 0.16);
+  --diff-cite-border: #d97706;
+  --diff-select-bg: rgba(37, 99, 235, 0.12);
+
+  /* Syntax highlighting (light) */
+  --syn-keyword: #cf222e;
+  --syn-string: #0a3069;
+  --syn-comment: #6e7781;
+  --syn-number: #0550ae;
+  --syn-title: #8250df;
+  --syn-attr: #0550ae;
+  --syn-type: #953800;
+
+  --shadow-sm: 0 1px 2px rgba(15, 23, 42, 0.06);
+  --shadow-md: 0 8px 24px rgba(15, 23, 42, 0.12);
+  --radius-sm: 5px;
+  --radius-md: 8px;
+  --radius-lg: 12px;
+}
+
+:root[data-theme='dark'] {
+  --bg-canvas: #0f1419;
+  --bg-subtle: #151b23;
+  --bg-elevated: #19212b;
+  --bg-hover: #212a36;
+  --bg-active: #1b2f4a;
+  --bg-topbar: #121820;
+  --bg-code: #0f1419;
+  --bg-gutter: #141a22;
+
+  --border-subtle: #232c37;
+  --border-default: #303b49;
+  --border-strong: #4a596d;
+
+  --text-primary: #e6edf3;
+  --text-secondary: #a2aebc;
+  --text-muted: #7d8997;
+  --text-inverse: #0f1419;
+
+  --accent: #58a6ff;
+  --accent-hover: #79b8ff;
+  --accent-soft: rgba(88, 166, 255, 0.14);
+  --accent-border: rgba(88, 166, 255, 0.4);
+
+  --status-open-bg: rgba(46, 160, 67, 0.22);
+  --status-open-fg: #56d364;
+  --status-merged-bg: rgba(163, 113, 247, 0.22);
+  --status-merged-fg: #d2a8ff;
+  --status-closed-bg: rgba(248, 81, 73, 0.22);
+  --status-closed-fg: #ff7b72;
+  --status-draft-bg: rgba(139, 148, 158, 0.2);
+  --status-draft-fg: #b1bac4;
+
+  --warning-bg: rgba(187, 128, 9, 0.18);
+  --warning-border: rgba(210, 153, 34, 0.5);
+  --warning-fg: #f0c36d;
+
+  --danger-bg: rgba(248, 81, 73, 0.16);
+  --danger-border: rgba(248, 81, 73, 0.5);
+  --danger-fg: #ffa198;
+  --danger: var(--danger-fg);
+
+  --warning: var(--warning-fg);
+
+  --success-bg: rgba(46, 160, 67, 0.18);
+  --success-border: rgba(63, 185, 80, 0.5);
+  --success-fg: #7ee787;
+  --success: var(--success-fg);
+
+  /* Accessible red/green diff tokens (dark) */
+  --diff-add-bg: rgba(46, 160, 67, 0.16);
+  --diff-add-gutter: rgba(46, 160, 67, 0.28);
+  --diff-add-word: rgba(46, 160, 67, 0.42);
+  --diff-add-fg: #7ee787;
+
+  --diff-del-bg: rgba(248, 81, 73, 0.16);
+  --diff-del-gutter: rgba(248, 81, 73, 0.28);
+  --diff-del-word: rgba(248, 81, 73, 0.42);
+  --diff-del-fg: #ffa198;
+
+  --diff-empty-bg: #131922;
+  --diff-hunk-bg: rgba(56, 139, 253, 0.15);
+  --diff-hunk-fg: #79c0ff;
+  --diff-cite-bg: rgba(210, 153, 34, 0.22);
+  --diff-cite-border: #e3b341;
+  --diff-select-bg: rgba(88, 166, 255, 0.18);
+
+  /* Syntax highlighting (dark) */
+  --syn-keyword: #ff7b72;
+  --syn-string: #a5d6ff;
+  --syn-comment: #8b949e;
+  --syn-number: #79c0ff;
+  --syn-title: #d2a8ff;
+  --syn-attr: #79c0ff;
+  --syn-type: #ffa657;
+
+  --shadow-sm: 0 1px 2px rgba(0, 0, 0, 0.35);
+  --shadow-md: 0 10px 28px rgba(0, 0, 0, 0.55);
+}

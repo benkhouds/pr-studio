@@ -1,0 +1,34 @@
+{
+  "name": "pr-studio",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "Local browser-based GitHub pull request review workspace",
+  "engines": {
+    "node": ">=20.19.0 <23.0.0"
+  },
+  "workspaces": [
+    "packages/*",
+    "apps/*"
+  ],
+  "scripts": {
+    "dev": "npm run build --workspace=@pr-studio/contracts && concurrently -k -n server,web -c cyan,magenta \"npm run dev --workspace=@pr-studio/server\" \"npm run dev --workspace=@pr-studio/web\"",
+    "build": "npm run build --workspace=@pr-studio/contracts && npm run build --workspace=@pr-studio/web && npm run build --workspace=@pr-studio/server",
+    "start": "npm run start --workspace=@pr-studio/server",
+    "typecheck": "npm run typecheck --workspace=@pr-studio/contracts && npm run typecheck --workspace=@pr-studio/server && npm run typecheck --workspace=@pr-studio/web",
+    "lint": "eslint packages apps",
+    "test": "vitest run",
+    "test:watch": "vitest"
+  },
+  "devDependencies": {
+    "@eslint/js": "^9.20.0",
+    "concurrently": "^9.1.2",
+    "eslint": "^9.20.0",
+    "eslint-plugin-react-hooks": "^5.1.0",
+    "globals": "^15.14.0",
+    "tsx": "^4.19.2",
+    "typescript": "^5.7.3",
+    "typescript-eslint": "^8.24.0",
+    "vitest": "^3.0.5"
+  }
+}
