@@ -4,6 +4,30 @@ A local-only, browser-based GitHub pull request review workspace combining a mul
 
 > **Live local server default:** `http://127.0.0.1:4318` (loopback-only, token-authenticated, SQLite-backed).
 
+## Download and Run
+
+### macOS, Linux, or Windows with WSL
+
+1. Install [Node.js 20.19+](https://nodejs.org/) and [GitHub CLI](https://cli.github.com/).
+2. Download or clone the repository:
+
+```bash
+git clone https://github.com/benkhouds/pr-studio.git
+cd pr-studio
+```
+
+3. Authenticate GitHub CLI and install/start PR Studio:
+
+```bash
+gh auth login
+npm install
+npm run dev
+```
+
+Open <http://127.0.0.1:4318>. For a production build instead, run `npm run build && npm start`.
+
+The app stores its SQLite data outside the repository. PR Studio binds only to `127.0.0.1`; keep GitHub CLI authenticated for PR access.
+
 ---
 
 ## 1. UI Structure & Information Architecture
@@ -121,7 +145,6 @@ A local-only, browser-based GitHub pull request review workspace combining a mul
 - **In-app Tech Spec / User Story enrichment**: `spec-linker.ts` extracts links/sections from PR descriptions; fetching live work-item details (e.g., ADO `AB#<id>` or GitHub Issues) is not yet wired.
 - **Legacy component cleanup**: older pre-v2 components (`GuidedRouteRail.tsx`, `GuidedStopHeader.tsx`, `GuidedInspectorPanel.tsx`, `SettingsModal.tsx`, `StackWorkspacePage.tsx`) remain in the tree for compatibility/reference and can be consolidated or removed once Phase 2+ settles.
 - **Browser E2E tests**: currently covered by Vitest unit/component/integration tests and curl smoke checks; no Playwright end-to-end UI test suite yet.
-- **Git hygiene**: repository files in `/Users/work/Source/pr-studio` have not yet been committed to git history.
 
 ---
 
