@@ -227,6 +227,28 @@ describe('PR Chat', () => {
     expect(onOpenPublish).toHaveBeenCalled();
   });
 
+  it('shows outside-PR citations as clickable exact source links', () => {
+    const current = thread('active', 'Latest');
+    const outsideCitation = {
+      id: 'outside', owner: 'acme', repo: 'app', prNumber: 10, snapshotId: 'snap',
+      path: 'src/validation.ts', side: 'RIGHT' as const, startLine: 42, endLine: 48,
+      label: 'validation.ts:42-48', verified: true, outsidePr: true,
+    };
+    const answer = chatMessageSchema.parse({
+      id: 'answer', threadId: current.id, role: 'assistant', content: 'The issue is outside this PR.',
+      citations: [outsideCitation], createdAt: '',
+    });
+    const onFollowCitation = vi.fn();
+    render(<QueryClientProvider client={new QueryClient()}>
+      <PrChatPanel {...panelProps} threads={[current]} messages={[answer]} outgoing={null}
+        onSendMessage={vi.fn()} onStopMessage={vi.fn()} onDismissOutgoing={vi.fn()}
+        onFollowCitation={onFollowCitation} />
+    </QueryClientProvider>);
+    fireEvent.click(screen.getByRole('button', { name: 'Sources' }));
+    fireEvent.click(screen.getByRole('button', { name: /src\/validation\.ts:42-48/i }));
+    expect(onFollowCitation).toHaveBeenCalledWith(outsideCitation);
+  });
+
   it('shows which code each reply could search', () => {
     const current = thread('active', 'Latest');
     const reply = (id: string, workspaceContext: object) => chatMessageSchema.parse({

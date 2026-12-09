@@ -62,6 +62,38 @@ export function registerChatRoutes(app: FastifyInstance, chatService: ChatServic
     return chatService.listMessages(threadId);
   });
 
+  app.get('/api/repos/:owner/:repo/pulls/:number/chat/workspace-file', async (request, reply) => {
+    const { owner, repo, number } = prParamsSchema.parse(request.params);
+    const query = z.object({
+      revision: z.string().min(7).max(64),
+      path: z.string().min(1).max(1000),
+    }).parse(request.query);
+    const content = await chatService.readWorkspaceFile(
+      owner,
+      repo,
+      number,
+      query.revision,
+      query.path,
+    );
+    if (content === null) return reply.code(404).send({ error: 'Workspace file not found.', code: 'NOT_FOUND' });
+    return {
+      snapshotId: '',
+      path: query.path,
+      previousPath: null,
+      status: 'unchanged',
+      baseKind: 'text',
+      headKind: 'text',
+      baseContent: content,
+      headContent: content,
+      baseSize: Buffer.byteLength(content),
+      headSize: Buffer.byteLength(content),
+      lineEnding: content.includes('\r\n') ? 'CRLF' : 'LF',
+      languageHint: '',
+      patch: null,
+      reviewableLines: { left: [], right: [], hunks: [] },
+    };
+  });
+
   app.post(
     '/api/repos/:owner/:repo/pulls/:number/chat/threads/:threadId/messages',
     async (request, reply) => {

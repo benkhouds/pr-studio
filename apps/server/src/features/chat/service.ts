@@ -1,4 +1,6 @@
 import crypto from 'node:crypto';
+import path from 'node:path';
+import { readFile, realpath } from 'node:fs/promises';
 import { z } from 'zod';
 import { aggregateOperationUsage, runAiOperation } from '../../integrations/ai/execution.js';
 import type {
@@ -31,7 +33,7 @@ import { RecapService, RecapServiceError } from '../recaps/service.js';
 import { collectTechnicalEvidence } from './review-evidence.js';
 import { scoutWorkspace } from './workspace-scout.js';
 import { materializePrHeadFiles } from './pr-head-files.js';
-import { ensurePrHeadCommit, PrCheckoutPool, type PrCheckoutLease } from './pr-checkouts.js';
+import { ensurePrHeadCommit, PrCheckoutPool, runGit, type PrCheckoutLease } from './pr-checkouts.js';
 import { ManagedClones, prefetchMissingBlobs } from './managed-clones.js';
 import {
   isBinaryAssetFile,
@@ -51,6 +53,76 @@ export class ChatService {
     private readonly github?: GitHubGateway,
     private readonly codeAccess: { checkouts?: PrCheckoutPool; managedClones?: ManagedClones } = {},
   ) {}
+
+  async readWorkspaceFile(
+    owner: string,
+    repo: string,
+    prNumber: number,
+    revision: string,
+    filePath: string,
+    signal?: AbortSignal,
+  ): Promise<string | null> {
+    const normalized = filePath.replace(/\\/g, '/').replace(/^\.?\//, '');
+    if (!normalized || normalized.startsWith('../') || normalized.includes('/../') ||
+      matchSecretFile(normalized) || isBinaryAssetFile(normalized)) return null;
+
+    const snapshot = this.store.getLatestSnapshot(owner, repo, prNumber);
+    if (!snapshot) return null;
+    const repoKey = `${owner}/${repo}`;
+    const prefs = this.store.getPreferences();
+    const workspaceRoot = prefs.repositoryWorkspaces[repoKey.toLowerCase()];
+    const managedEnabled = prefs.managedCloneRepos.includes(repoKey.toLowerCase());
+    let lease: PrCheckoutLease | null = null;
+    try {
+      if (this.codeAccess.checkouts) {
+        const gitRoot = workspaceRoot ?? (managedEnabled ? this.codeAccess.managedClones?.dir(owner, repo) : undefined);
+        if (gitRoot) {
+          lease = await this.codeAccess.checkouts.lease({
+            repoKey,
+            gitRoot,
+            prNumber,
+            headSha: snapshot.headSha,
+            signal,
+            prefetch: managedEnabled && this.codeAccess.managedClones
+              ? oids => prefetchMissingBlobs(gitRoot, oids, signal)
+              : undefined,
+          });
+          try {
+            const target = path.resolve(lease.path, normalized);
+            if (!target.startsWith(`${path.resolve(lease.path)}${path.sep}`)) return null;
+            return await readFile(target, 'utf8');
+          } catch {
+            // Fall through to exact-revision Git reads.
+          }
+        }
+      }
+
+      if (workspaceRoot) {
+        const root = await realpath(workspaceRoot).catch(() => null);
+        if (root) {
+          try {
+            return await runGit(root, ['show', `${snapshot.headSha}:${normalized}`], { signal, timeoutMs: 15_000 });
+          } catch {
+            try {
+              const target = path.resolve(root, normalized);
+              if (target.startsWith(`${root}${path.sep}`)) return await readFile(target, 'utf8');
+            } catch {
+              return null;
+            }
+          }
+        }
+      }
+
+      if (managedEnabled && this.codeAccess.managedClones) {
+        const root = await this.codeAccess.managedClones.ensure(owner, repo, signal);
+        await ensurePrHeadCommit(root, prNumber, snapshot.headSha, { signal });
+        return await runGit(root, ['show', `${snapshot.headSha}:${normalized}`], { signal, timeoutMs: 15_000 }).catch(() => null);
+      }
+      return null;
+    } finally {
+      lease?.release();
+    }
+  }
 
   listThreads(scopeKind: 'pr' | 'stack', scopeKey: string): ChatThread[] {
     return this.store.listChatThreads(scopeKind, scopeKey);
@@ -395,7 +467,14 @@ export class ChatService {
     if (TOOL_CALL_TEXT.test(completion.text)) {
       throw new RecapServiceError('The model proposed a tool call instead of answering. No tool was run by PR Studio. Rephrase the question or pin the relevant file.', 502, 'CHAT_NO_ANSWER');
     }
-    const citations = extractVerifiedChatCitations(completion.text, [snapshot]);
+    const citations = await extractVerifiedChatCitations(
+      completion.text,
+      [snapshot],
+      async (filePath, revision) => {
+        const content = await this.readWorkspaceFile(owner, repo, prNumber, revision, filePath, signal);
+        return content !== null;
+      },
+    );
     const assistantMessage = this.store.appendChatMessage({
       threadId: updatedThread.id,
       role: 'assistant',
@@ -649,10 +728,11 @@ export function selectRelevantFileDiffs(params: {
   return { diffText: blocks.join('\n\n'), attachedPaths };
 }
 
-export function extractVerifiedChatCitations(
+export async function extractVerifiedChatCitations(
   text: string,
   snapshots: PullRequestSnapshot[],
-): CodeCitation[] {
+  resolveOutsidePr?: (path: string, revision: string) => Promise<boolean>,
+): Promise<CodeCitation[]> {
   const fileIndex = new Map<
     string,
     { snapshot: PullRequestSnapshot; file: PullRequestSnapshot['files'][number] }
@@ -697,6 +777,32 @@ export function extractVerifiedChatCitations(
           resolved = byBase[0];
         }
       }
+    }
+    if (!resolved && resolveOutsidePr) {
+      const snapshot = snapshots[0];
+      if (!snapshot) continue;
+      const exists = await resolveOutsidePr(rawPath, snapshot.headSha);
+      if (!exists) continue;
+      const clampedEnd = Math.max(startLine, endLine);
+      const dedupeKey = `${snapshot.snapshotId}:${rawPath}:workspace:${startLine}-${clampedEnd}`;
+      if (seen.has(dedupeKey) || citations.length >= 16) continue;
+      seen.add(dedupeKey);
+      const shortName = rawPath.split('/').slice(-2).join('/');
+      citations.push({
+        id: crypto.randomUUID(),
+        owner: snapshot.owner,
+        repo: snapshot.repo,
+        prNumber: snapshot.number,
+        snapshotId: snapshot.snapshotId,
+        path: rawPath,
+        side: 'RIGHT',
+        startLine,
+        endLine: clampedEnd,
+        label: `${shortName}:${startLine}${clampedEnd > startLine ? `-${clampedEnd}` : ''}`,
+        verified: true,
+        outsidePr: true,
+      });
+      continue;
     }
     if (!resolved) continue;
 

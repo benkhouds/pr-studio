@@ -243,6 +243,19 @@ export const api = {
     );
   },
 
+  getChatWorkspaceFile: (
+    owner: string,
+    repo: string,
+    number: number,
+    revision: string,
+    filePath: string,
+  ) => {
+    const params = new URLSearchParams({ revision, path: filePath });
+    return request<FileContentPayload>(
+      `/api/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/pulls/${number}/chat/workspace-file?${params.toString()}`,
+    );
+  },
+
   toggleFileViewed: (
     owner: string,
     repo: string,

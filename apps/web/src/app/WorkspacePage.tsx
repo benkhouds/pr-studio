@@ -137,6 +137,7 @@ function WorkspacePageInner({
   const [activeStackId, setActiveStackId] = useState<string | null>(stackIdFromUrl);
   const [showPublishModal, setShowPublishModal] = useState(false);
   const [activeCitation, setActiveCitation] = useState<ActiveCitationHighlight | null>(null);
+  const [workspaceCitation, setWorkspaceCitation] = useState<CodeCitation | null>(null);
   const [focusLineReq, setFocusLineReq] = useState<{
     side: DiffSide;
     line: number;
@@ -209,6 +210,7 @@ function WorkspacePageInner({
 
   const selectReviewFile = useCallback((path: string) => {
     setSelectedPath(path);
+    setWorkspaceCitation(null);
     setActiveCitation(null);
     setFocusLineReq(null);
     switchTab('review', { path });
@@ -241,6 +243,7 @@ function WorkspacePageInner({
   // Auto-select initial file from URL or first changed file
   useEffect(() => {
     if (!snapshot) return;
+    if (workspaceCitation) return;
     const urlFile = searchParams.get('file');
     if (urlFile && snapshot.files.some((f) => f.path === urlFile)) {
       setSelectedPath(urlFile);
@@ -273,17 +276,37 @@ function WorkspacePageInner({
 
     setSelectedPath((current) => current && snapshot.files.some((f) => f.path === current)
       ? current : snapshot.files[0]?.path ?? null);
-  }, [snapshot, owner, repo, prNumber, searchParams]);
+  }, [snapshot, owner, repo, prNumber, searchParams, workspaceCitation]);
 
   const selectedFileSummary = useMemo(
-    () => snapshot?.files.find((f) => f.path === selectedPath) ?? null,
-    [snapshot, selectedPath],
+    () => workspaceCitation && workspaceCitation.path === selectedPath
+      ? {
+          path: workspaceCitation.path,
+          previousPath: null,
+          status: 'unchanged' as const,
+          additions: 0,
+          deletions: 0,
+          changes: 0,
+          blobSha: null,
+          patch: null,
+          hasPatch: false,
+          isTruncatedPatch: false,
+          reviewableLines: { left: [], right: [], hunks: [] },
+          viewed: false,
+          viewedRevisionMatch: true,
+        }
+      : snapshot?.files.find((f) => f.path === selectedPath) ?? null,
+    [snapshot, selectedPath, workspaceCitation],
   );
 
   const fileContentQuery = useQuery({
-    queryKey: ['file-content', owner, repo, prNumber, snapshot?.snapshotId, selectedPath],
+    queryKey: workspaceCitation
+      ? ['chat-workspace-file', owner, repo, prNumber, snapshot?.headSha, selectedPath]
+      : ['file-content', owner, repo, prNumber, snapshot?.snapshotId, selectedPath],
     enabled: Boolean(snapshot && selectedPath && (activeTab === 'review' || activeTab === 'story')),
-    queryFn: () => api.getFileContent(owner, repo, prNumber, snapshot!.snapshotId, selectedPath!),
+    queryFn: () => workspaceCitation
+      ? api.getChatWorkspaceFile(owner, repo, prNumber, snapshot!.headSha, selectedPath!)
+      : api.getFileContent(owner, repo, prNumber, snapshot!.snapshotId, selectedPath!),
     staleTime: 5 * 60_000,
   });
 
@@ -858,6 +881,19 @@ function WorkspacePageInner({
         endLine: citation.endLine,
         tab: 'review',
       });
+      return;
+    }
+
+    if (citation.outsidePr) {
+      setWorkspaceCitation(citation);
+      setActiveCitation({
+        citation,
+        returnLabel: source === 'pr-chat' ? 'Back to Chat' : 'Back to Stack',
+      });
+      setReturnTarget(source);
+      setSelectedPath(citation.path);
+      switchTab('review');
+      setFocusLineReq({ side: 'RIGHT', line: citation.startLine, seq: Date.now() });
       return;
     }
 

@@ -73,6 +73,7 @@ export const codeCitationSchema = z.object({
   label: z.string().optional(),
   verified: z.boolean(),
   invalidReason: z.string().optional(),
+  outsidePr: z.boolean().optional(),
 });
 export type CodeCitation = z.infer<typeof codeCitationSchema>;
 
