@@ -244,9 +244,11 @@ describe('PR Chat', () => {
         onSendMessage={vi.fn()} onStopMessage={vi.fn()} onDismissOutgoing={vi.fn()}
         onFollowCitation={onFollowCitation} />
     </QueryClientProvider>);
-    fireEvent.click(screen.getByRole('button', { name: 'Sources' }));
-    fireEvent.click(screen.getByRole('button', { name: /src\/validation\.ts:42-48/i }));
+    fireEvent.click(screen.getByRole('button', { name: /Workspace: src\/validation\.ts:42-48/i }));
     expect(onFollowCitation).toHaveBeenCalledWith(outsideCitation);
+    fireEvent.click(screen.getByRole('button', { name: 'Sources' }));
+    const panel = within(screen.getByRole('complementary', { name: 'Context' }));
+    expect(panel.getByText('Workspace files mentioned (1)')).toBeInTheDocument();
   });
 
   it('shows which code each reply could search', () => {

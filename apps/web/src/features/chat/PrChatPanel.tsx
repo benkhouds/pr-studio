@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { useQuery } from '@tanstack/react-query';
-import { BookOpen, Loader2, MessageSquarePlus, PanelRight, Plus, Send, X } from 'lucide-react';
+import { ArrowUpRight, BookOpen, Loader2, MessageSquarePlus, PanelRight, Plus, Send, X } from 'lucide-react';
 import type {
   AiProviderKind,
   ChatCodeAttachment,
@@ -308,6 +308,27 @@ export function PrChatPanel({
             <article key={message.id} className={`pr-chat-message ${message.role}`}>
               <strong>{message.role === 'user' ? 'You' : 'AI reviewer'}</strong>
               <MarkdownView content={message.content} />
+              {message.role === 'assistant' && message.citations.length > 0 && (
+                <div className="pr-chat-inline-citations" aria-label="Code citations">
+                  {message.citations.map(citation => (
+                    <button
+                      key={citation.id}
+                      type="button"
+                      className="pr-chat-source-link mono"
+                      title={citation.outsidePr ? 'Open workspace file outside this PR' : 'Open pull request file'}
+                      onClick={() => onFollowCitation(citation)}
+                    >
+                      <BookOpen size={12} />
+                      <span>
+                        {citation.outsidePr ? 'Workspace: ' : 'PR: '}
+                        {citation.path}:{citation.startLine}
+                        {citation.endLine > citation.startLine ? `-${citation.endLine}` : ''}
+                      </span>
+                      <ArrowUpRight size={12} />
+                    </button>
+                  ))}
+                </div>
+              )}
               {message.role === 'assistant' && message.usage && formatUsage(message.usage) && (
                 <small className="pr-chat-message-usage muted">
                   {[formatUsage(message.usage), message.usage.model || message.model].filter(Boolean).join(' · ')}

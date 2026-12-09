@@ -34,6 +34,8 @@ export function ChatContextPanel({
   const sourceMessages = selectedMessage ? [selectedMessage] : messages;
   const citations = [...new Map(sourceMessages.flatMap(message => message.citations)
     .map(citation => [JSON.stringify([citation.snapshotId, citation.path, citation.side, citation.startLine, citation.endLine]), citation])).values()];
+  const prCitations = citations.filter(citation => !citation.outsidePr);
+  const workspaceCitations = citations.filter(citation => citation.outsidePr);
   const paths = [...new Set(sourceMessages.filter(message => message.role === 'assistant').flatMap(message => message.attachedContextPaths))];
   const lastScout = [...sourceMessages].reverse().find(message => message.workspaceContext)?.workspaceContext;
   const attachments = sourceMessages.flatMap(message => message.attachment ? [{ id: message.id, value: message.attachment }] : []);
@@ -53,14 +55,29 @@ export function ChatContextPanel({
             {selectedMessage && <button type="button" className="btn btn-sm" onClick={onClearMessage}>Show all</button>}
           </div>
           {lastScout && <CodeViewSummary context={lastScout} selected={Boolean(selectedMessage)} />}
-          {citations.length > 0 && <ul className="pr-chat-context-list">
-            {citations.map(citation => <li key={citation.id}>
+          {prCitations.length > 0 && <details open={selectedMessage ? true : undefined}>
+            <summary>Pull request citations ({prCitations.length})</summary>
+            <ul className="pr-chat-context-list">
+            {prCitations.map(citation => <li key={citation.id}>
               <button type="button" className="pr-chat-source-link mono" onClick={() => onFollowCitation(citation)}>
                 <span>{citation.path}:{citation.startLine}{citation.endLine > citation.startLine ? `-${citation.endLine}` : ''}</span>
                 <ArrowUpRight size={12} />
               </button>
             </li>)}
-          </ul>}
+            </ul>
+          </details>}
+          {workspaceCitations.length > 0 && <details open>
+            <summary>Workspace files mentioned ({workspaceCitations.length})</summary>
+            <p className="muted">Outside this PR's changed files.</p>
+            <ul className="pr-chat-context-list">
+            {workspaceCitations.map(citation => <li key={citation.id}>
+              <button type="button" className="pr-chat-source-link mono" onClick={() => onFollowCitation(citation)}>
+                <span>{citation.path}:{citation.startLine}{citation.endLine > citation.startLine ? `-${citation.endLine}` : ''}</span>
+                <ArrowUpRight size={12} />
+              </button>
+            </li>)}
+            </ul>
+          </details>}
           {paths.length > 0 && <details open={selectedMessage ? true : undefined}>
             <summary>Code files used ({paths.length})</summary>
             <ul className="pr-chat-context-list mono">

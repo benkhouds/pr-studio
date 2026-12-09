@@ -1275,7 +1275,7 @@ export const DiffViewer = memo(function DiffViewer({
           }}
         >
           <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
-            <strong>Recap citation:</strong>
+            <strong>{activeCitation.citation.outsidePr ? 'Workspace file citation:' : 'Recap citation:'}</strong>
             <span className="mono">
               {activeCitation.citation.path}:{activeCitation.citation.startLine}
               {activeCitation.citation.endLine > activeCitation.citation.startLine
