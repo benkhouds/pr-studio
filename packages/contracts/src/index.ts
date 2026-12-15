@@ -6,3 +6,4 @@ export * from './ai-workspace.js';
 export * from './recaps.js';
 export * from './guided-review.js';
 export * from './usage-cache.js';
+export * from './review-agents.js';

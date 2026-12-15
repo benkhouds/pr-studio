@@ -8,6 +8,12 @@ import { registerChatRoutes } from '../features/chat/routes.js';
 import { registerWorkspaceRoutes } from '../features/chat/workspace-routes.js';
 import { ManagedClones } from '../features/chat/managed-clones.js';
 import { PrCheckoutPool } from '../features/chat/pr-checkouts.js';
+import {
+  ReviewAgentService,
+  ReviewAgentServiceError,
+  type AgentCompletionFn,
+} from '../features/agents/service.js';
+import { registerAgentRoutes } from '../features/agents/routes.js';
 import { CommentService, CommentServiceError } from '../features/comments/service.js';
 import { registerCommentRoutes } from '../features/comments/routes.js';
 import {
@@ -41,6 +47,7 @@ export interface AppDependencies {
   github: GitHubGateway;
   recapProviderFactory?: RecapProviderFactory;
   chatCompletionFn?: ChatCompletionFn;
+  agentCompletionFn?: AgentCompletionFn;
   prCheckoutPool?: PrCheckoutPool;
   guidedReviewCompletionFn?: GuidedReviewCompletionFn;
   logger?: boolean;
@@ -88,6 +95,12 @@ export function createApp(deps: AppDependencies): FastifyInstance {
       });
     }
     if (error instanceof GuidedReviewServiceError) {
+      return reply.code(error.statusCode).send({
+        error: error.message,
+        code: error.code,
+      });
+    }
+    if (error instanceof ReviewAgentServiceError) {
       return reply.code(error.statusCode).send({
         error: error.message,
         code: error.code,
@@ -155,7 +168,10 @@ export function createApp(deps: AppDependencies): FastifyInstance {
   });
 
   const github = cacheGitHubGateway(deps.github, deps.store);
-  const prService = new PullRequestService(github, deps.store);
+  const managedClones = new ManagedClones(path.join(deps.config.dataDir, 'repos'));
+  const checkoutPool =
+    deps.prCheckoutPool ?? new PrCheckoutPool(path.join(deps.config.dataDir, 'pr-checkouts'));
+  const prService = new PullRequestService(github, deps.store, managedClones);
   const commentService = new CommentService(github, deps.store);
   const stackService = new StackService(github, deps.store, prService);
   const recapService = new RecapService(
@@ -165,13 +181,19 @@ export function createApp(deps: AppDependencies): FastifyInstance {
     deps.recapProviderFactory ?? createRecapProvider,
     github,
   );
-  const managedClones = new ManagedClones(path.join(deps.config.dataDir, 'repos'));
   const chatService = new ChatService(
     deps.store,
     recapService,
     deps.chatCompletionFn,
     github,
-    { checkouts: deps.prCheckoutPool ?? new PrCheckoutPool(path.join(deps.config.dataDir, 'pr-checkouts')), managedClones },
+    { checkouts: checkoutPool, managedClones },
+  );
+  const reviewAgentService = new ReviewAgentService(
+    deps.store,
+    recapService,
+    commentService,
+    deps.agentCompletionFn,
+    { checkouts: checkoutPool, managedClones },
   );
   const guidedReviewService = new GuidedReviewService(
     deps.store,
@@ -185,6 +207,7 @@ export function createApp(deps: AppDependencies): FastifyInstance {
   registerStackRoutes(app, stackService);
   registerRecapRoutes(app, recapService);
   registerChatRoutes(app, chatService);
+  registerAgentRoutes(app, reviewAgentService);
   registerWorkspaceRoutes(app, deps.store, managedClones);
   registerGuidedReviewRoutes(app, guidedReviewService);
   registerUsageRoutes(app, deps.store);

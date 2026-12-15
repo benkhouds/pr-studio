@@ -1,14 +1,13 @@
 import type { ReviewableLines } from '@pr-studio/contracts';
 import {
-  cacheHighlightedCodeLine,
   computeFullFileDiff,
+  computePatchOnlyDiff,
   type ComputedFileDiff,
 } from './diff-engine';
 
 type PendingRequest = {
   resolve: (value: ComputedFileDiff) => void;
   reject: (error: Error) => void;
-  languageHint: string;
 };
 
 let worker: Worker | null = null;
@@ -24,19 +23,16 @@ function getWorker(): Worker | null {
     worker.onmessage = (event: MessageEvent<{
       id: number;
       result?: ComputedFileDiff;
-      highlightedLines?: Array<[string, string]>;
       error?: string;
     }>) => {
       const request = pending.get(event.data.id);
       if (!request) return;
       pending.delete(event.data.id);
       if (event.data.result) {
-        for (const [line, html] of event.data.highlightedLines ?? []) {
-          cacheHighlightedCodeLine(line, request.languageHint, html);
-        }
         request.resolve(event.data.result);
+      } else {
+        request.reject(new Error(event.data.error ?? 'Diff worker failed.'));
       }
-      else request.reject(new Error(event.data.error ?? 'Diff worker failed.'));
     };
     worker.onerror = () => {
       const failedRequests = [...pending.values()];
@@ -58,18 +54,21 @@ export function computeFullFileDiffAsync(
   baseContent: string | null,
   headContent: string | null,
   reviewableLines: ReviewableLines,
-  languageHint = 'plaintext',
+  patchOnlyPatch?: string | null,
 ): Promise<ComputedFileDiff> {
+  const computeSync = () =>
+    patchOnlyPatch
+      ? computePatchOnlyDiff(patchOnlyPatch, reviewableLines)
+      : computeFullFileDiff(baseContent, headContent, reviewableLines);
+
   const activeWorker = getWorker();
   if (!activeWorker) {
-    return Promise.resolve().then(() =>
-      computeFullFileDiff(baseContent, headContent, reviewableLines),
-    );
+    return Promise.resolve().then(computeSync);
   }
 
   const id = ++requestId;
   return new Promise<ComputedFileDiff>((resolve, reject) => {
-    pending.set(id, { resolve, reject, languageHint });
-    activeWorker.postMessage({ id, baseContent, headContent, reviewableLines, languageHint });
-  }).catch(() => computeFullFileDiff(baseContent, headContent, reviewableLines));
+    pending.set(id, { resolve, reject });
+    activeWorker.postMessage({ id, baseContent, headContent, reviewableLines, patchOnlyPatch });
+  }).catch(() => computeSync());
 }

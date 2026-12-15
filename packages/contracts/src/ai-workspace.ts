@@ -2,7 +2,13 @@ import { z } from 'zod';
 import { codeCitationSchema, diffSideSchema } from './identifiers.js';
 import { aiProviderKindSchema } from './system.js';
 
-export const aiOperationKindSchema = z.enum(['recap', 'explain', 'chat', 'guided-review']);
+export const aiOperationKindSchema = z.enum([
+  'recap',
+  'explain',
+  'chat',
+  'guided-review',
+  'agent-review',
+]);
 export type AiOperationKind = z.infer<typeof aiOperationKindSchema>;
 
 export const complexityTierSchema = z.enum(['low', 'medium', 'high', 'critical']);

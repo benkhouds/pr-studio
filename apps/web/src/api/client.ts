@@ -1,4 +1,6 @@
 import type {
+  AgentReviewFinding,
+  AgentReviewRun,
   AiModelsCatalog,
   AiUsageSummary,
   AiUsageOverview,
@@ -9,10 +11,17 @@ import type {
   CodeExplanation,
   CreateChatThreadInput,
   CreateDraftInput,
+  CreateReviewAgentInput,
   CreateStackInput,
+  DraftAgentWithAiInput,
+  DraftAgentWithAiResult,
   DraftComment,
+  LaunchAgentReviewsInput,
   ProposeChatReviewCommentsInput,
   ProposeChatReviewCommentsResult,
+  ReviewAgent,
+  UpdateAgentFindingInput,
+  UpdateReviewAgentInput,
   DiscoveredStack,
   ExplainSelectionInput,
   FileContentPayload,
@@ -583,4 +592,60 @@ export const api = {
       `/api/guided-reviews/${encodeURIComponent(reviewId)}/state`,
       { method: 'PATCH', body: patch },
     ),
+
+  // --- Review Agents & Multi-Agent PR Runs ---
+  listReviewAgents: () =>
+    request<{ agents: ReviewAgent[] }>('/api/agents').then((res) => res.agents),
+
+  createReviewAgent: (input: CreateReviewAgentInput) =>
+    request<ReviewAgent>('/api/agents', { method: 'POST', body: input }),
+
+  updateReviewAgent: (agentId: string, input: UpdateReviewAgentInput) =>
+    request<ReviewAgent>(`/api/agents/${encodeURIComponent(agentId)}`, {
+      method: 'PATCH',
+      body: input,
+    }),
+
+  deleteReviewAgent: (agentId: string) =>
+    request<void>(`/api/agents/${encodeURIComponent(agentId)}`, { method: 'DELETE' }),
+
+  draftAgentWithAi: (input: DraftAgentWithAiInput, signal?: AbortSignal) =>
+    request<DraftAgentWithAiResult>('/api/agents/draft-with-ai', {
+      method: 'POST',
+      body: input,
+      signal,
+    }),
+
+  listAgentReviewRuns: (owner: string, repo: string, number: number) =>
+    request<{ runs: AgentReviewRun[] }>(
+      `/api/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/pulls/${number}/agent-runs`,
+    ).then((res) => res.runs),
+
+  launchAgentReviews: (
+    owner: string,
+    repo: string,
+    number: number,
+    input: LaunchAgentReviewsInput,
+  ) =>
+    request<{ runs: AgentReviewRun[] }>(
+      `/api/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/pulls/${number}/agent-runs`,
+      { method: 'POST', body: input },
+    ).then((res) => res.runs),
+
+  cancelAgentReviewRun: (runId: string) =>
+    request<AgentReviewRun>(`/api/agent-runs/${encodeURIComponent(runId)}/cancel`, {
+      method: 'POST',
+    }),
+
+  deleteAgentReviewRun: (runId: string, deleteDrafts = false) =>
+    request<void>(
+      `/api/agent-runs/${encodeURIComponent(runId)}${deleteDrafts ? '?deleteDrafts=true' : ''}`,
+      { method: 'DELETE' },
+    ),
+
+  updateAgentFinding: (findingId: string, input: UpdateAgentFindingInput) =>
+    request<AgentReviewFinding>(`/api/agent-findings/${encodeURIComponent(findingId)}`, {
+      method: 'PATCH',
+      body: input,
+    }),
 };

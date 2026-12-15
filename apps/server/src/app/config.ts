@@ -48,6 +48,8 @@ export function createServerConfig(overrides?: Partial<ServerConfig>): ServerCon
     sessionToken: overrides?.sessionToken ?? crypto.randomBytes(24).toString('hex'),
     webDistDir: overrides?.webDistDir ?? defaultWebDistDir,
     maxFileCacheEntries: overrides?.maxFileCacheEntries ?? 250,
-    maxFileContentBytes: overrides?.maxFileContentBytes ?? 1_500_000,
+    maxFileContentBytes:
+      overrides?.maxFileContentBytes ??
+      (process.env.PR_STUDIO_MAX_FILE_BYTES ? Number(process.env.PR_STUDIO_MAX_FILE_BYTES) : 0),
   };
 }

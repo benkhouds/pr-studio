@@ -88,6 +88,7 @@ export interface RunCopilotCliOptions {
   userPrompt: string;
   model?: string;
   effort?: ReasoningEffort;
+  requireEffort?: boolean;
   maxAiCredits?: number;
   timeoutMs?: number;
   signal?: AbortSignal;
@@ -135,50 +136,95 @@ export function claudeToolArgs(workspace?: string, extraReadDirs: string[] = [])
   ];
 }
 
-export async function runCopilotCli(opts: RunCopilotCliOptions): Promise<LocalCliRunResult> {
-  const startedAt = Date.now();
-  const usageFile = path.join(
-    os.tmpdir(),
-    `pr-studio-copilot-usage-${crypto.randomUUID()}.json`,
-  );
-
+export function buildCopilotCliArgs(opts: {
+  usageFile: string;
+  model?: string;
+  effort?: ReasoningEffort;
+  maxAiCredits?: number;
+  readOnlyWorkspace?: string;
+  extraReadDirs?: string[];
+}): string[] {
   const args: string[] = [
     '-s',
     '--no-custom-instructions',
     '--disable-builtin-mcps',
     '--usage-output-file',
-    usageFile,
+    opts.usageFile,
     ...copilotToolArgs(opts.readOnlyWorkspace, opts.extraReadDirs),
   ];
 
   const cleanModel = opts.model?.trim();
-  if (cleanModel && cleanModel !== 'auto') {
+  const hasExplicitModel = Boolean(cleanModel && cleanModel.toLowerCase() !== 'auto');
+  if (hasExplicitModel && cleanModel) {
     args.push('--model', cleanModel);
   }
-  if (opts.effort) {
+  // Copilot CLI rejects --reasoning-effort when the model is "auto" (or omitted)
+  if (opts.effort && hasExplicitModel) {
     args.push('--reasoning-effort', opts.effort);
   }
   if (opts.maxAiCredits !== undefined && Number.isFinite(opts.maxAiCredits)) {
     const clamped = Math.max(30, Math.round(opts.maxAiCredits));
     args.push('--max-ai-credits', String(clamped));
   }
+  return args;
+}
+
+export async function runCopilotCli(opts: RunCopilotCliOptions): Promise<LocalCliRunResult> {
+  if (opts.requireEffort && opts.effort && (!opts.model?.trim() || opts.model.trim().toLowerCase() === 'auto')) {
+    throw new LocalCliError('Select an explicit Copilot model to use a reasoning effort.', 'RUNTIME');
+  }
+  const startedAt = Date.now();
+  const usageFile = path.join(
+    os.tmpdir(),
+    `pr-studio-copilot-usage-${crypto.randomUUID()}.json`,
+  );
+
+  const cleanModel = opts.model?.trim();
+  const args = buildCopilotCliArgs({
+    usageFile,
+    model: cleanModel,
+    effort: opts.effort,
+    maxAiCredits: opts.maxAiCredits,
+    readOnlyWorkspace: opts.readOnlyWorkspace,
+    extraReadDirs: opts.extraReadDirs,
+  });
 
   const stdinPayload = `${opts.systemPrompt.trim()}\n\n${opts.userPrompt.trim()}\n`;
 
   try {
-    const { stdout, stderr, exitCode } = await spawnCliWithStdin({
-      binary: opts.binary ?? 'copilot',
-      args,
-      stdinPayload,
-      timeoutMs: opts.timeoutMs ?? 240_000,
-      signal: opts.signal,
-      cwd: opts.readOnlyWorkspace,
-    }).catch((error: unknown) => {
-      if (error instanceof LocalCliError) {
-        error.telemetry = parseClaudeOutputJson(error.stdout)?.telemetry;
-      }
-      throw error;
-    });
+    const invoke = (cliArgs: string[]) =>
+      spawnCliWithStdin({
+        binary: opts.binary ?? 'copilot',
+        args: cliArgs,
+        stdinPayload,
+        timeoutMs: opts.timeoutMs ?? 240_000,
+        signal: opts.signal,
+        cwd: opts.readOnlyWorkspace,
+      }).catch((error: unknown) => {
+        if (error instanceof LocalCliError) {
+          error.telemetry = parseClaudeOutputJson(error.stdout)?.telemetry;
+        }
+        throw error;
+      });
+
+    let { stdout, stderr, exitCode } = await invoke(args);
+
+    if (
+      exitCode !== 0 &&
+      !opts.requireEffort &&
+      args.includes('--reasoning-effort') &&
+      /does not support reasoning effort/i.test(`${stderr}\n${stdout}`)
+    ) {
+      const retryArgs = buildCopilotCliArgs({
+        usageFile,
+        model: cleanModel,
+        effort: undefined,
+        maxAiCredits: opts.maxAiCredits,
+        readOnlyWorkspace: opts.readOnlyWorkspace,
+        extraReadDirs: opts.extraReadDirs,
+      });
+      ({ stdout, stderr, exitCode } = await invoke(retryArgs));
+    }
 
     const usageRaw = await fs.readFile(usageFile, 'utf8').catch(() => '');
     const parsedUsage = usageRaw ? parseCopilotUsageJson(usageRaw) : null;

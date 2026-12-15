@@ -6,6 +6,7 @@ import { GUIDED_REVIEW_MIGRATION } from './migrations/004_guided_review.js';
 import { PERFORMANCE_MIGRATION } from './migrations/005_performance.js';
 import { REVIEW_EVENTS_MIGRATION } from './migrations/006_review_events.js';
 import { CHAT_WORKSPACE_CONTEXT_MIGRATION } from './migrations/007_chat_workspace_context.js';
+import { REVIEW_AGENTS_MIGRATION } from './migrations/008_review_agents.js';
 
 const MIGRATIONS: SqlMigration[] = [
   INITIAL_MIGRATION,
@@ -15,6 +16,7 @@ const MIGRATIONS: SqlMigration[] = [
   PERFORMANCE_MIGRATION,
   REVIEW_EVENTS_MIGRATION,
   CHAT_WORKSPACE_CONTEXT_MIGRATION,
+  REVIEW_AGENTS_MIGRATION,
 ];
 
 export function openDatabase(dbPath: string): Database.Database {

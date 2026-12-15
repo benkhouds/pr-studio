@@ -8,7 +8,7 @@ import { isBinaryAssetFile, matchSecretFile } from '../review/complexity-scorer.
 
 const MAX_FILES = 80;
 const MAX_ARCHIVE_FILES = 2_500;
-const MAX_FILE_BYTES = 1_500_000;
+const MAX_FILE_BYTES = 10_000_000;
 
 function gitShow(root: string, spec: string, signal?: AbortSignal): Promise<string | null> {
   return new Promise(resolve => {

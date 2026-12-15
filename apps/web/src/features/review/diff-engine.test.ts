@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { buildDisplayBlocks, computeFullFileDiff } from './diff-engine';
+import { buildDisplayBlocks, computeFullFileDiff, computePatchOnlyDiff } from './diff-engine';
 import { computeFullFileDiffAsync } from './diff-worker-client';
 
 describe('diff-engine', () => {
@@ -83,5 +83,27 @@ describe('diff-engine', () => {
       hunks: [],
     });
     expect(diff.unified.map((row) => row.text)).toEqual(['before', 'after']);
+  });
+
+  it('computes a patch-only diff with line numbers and intra-line segments', () => {
+    const patch = [
+      '@@ -10,3 +10,3 @@ export class InvoiceDetailsController {',
+      '   const tax = getTax();',
+      '-  return total + tax;',
+      '+  return total + tax + fee;',
+      ' }',
+    ].join('\n');
+    const diff = computePatchOnlyDiff(patch, {
+      left: [10, 11, 12],
+      right: [10, 11, 12],
+      hunks: [],
+    });
+    expect(diff.patchOnly).toBe(true);
+    expect(diff.split).toHaveLength(3);
+    expect(diff.split[1]?.left.line).toBe(11);
+    expect(diff.split[1]?.right.line).toBe(11);
+    expect(diff.split[1]?.right.segments?.some((s) => s.changed && s.text.includes('fee'))).toBe(true);
+    expect(diff.lastLeftLine).toBe(12);
+    expect(diff.lastRightLine).toBe(12);
   });
 });

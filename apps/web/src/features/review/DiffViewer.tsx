@@ -40,6 +40,7 @@ import { CodeExplainDrawer, type SelectedCodeRange } from './CodeExplainDrawer';
 import {
   buildDisplayBlocks,
   computeFullFileDiff,
+  computePatchOnlyDiff,
   highlightCodeLine,
   type ComputedFileDiff,
   type DisplayBlock,
@@ -53,14 +54,43 @@ const SPLIT_RATIO_STORAGE_KEY = 'pr-studio.split-left-pct';
 
 type RowNavigationRef = React.MutableRefObject<((index: number, behavior: ScrollBehavior) => void) | null>;
 
+type TableBlock<T> =
+  | DisplayBlock<T>
+  | {
+      type: 'slot';
+      id: string;
+      anchorRowIndex: number;
+      keys: Array<{ side: DiffSide; line: number }>;
+    };
+
 function useDiffVirtualizer<T extends { index: number }>(
-  blocks: DisplayBlock<T>[], scrollRef: React.RefObject<HTMLDivElement>,
-  virtualize: boolean, estimatedRowHeight: number, navigationRef: RowNavigationRef,
+  blocks: TableBlock<T>[],
+  scrollRef: React.RefObject<HTMLDivElement>,
+  virtualize: boolean,
+  estimatedRowHeight: number,
+  navigationRef: RowNavigationRef,
 ) {
+  const estimateSize = useCallback(
+    (index: number) => {
+      const block = blocks[index];
+      if (block?.type === 'slot') return 180;
+      if (block?.type === 'collapsed') return 40;
+      return estimatedRowHeight;
+    },
+    [blocks, estimatedRowHeight],
+  );
+
   const virtualizer = useVirtualizer({
     count: blocks.length,
     getScrollElement: () => scrollRef.current,
-    estimateSize: (index) => blocks[index]?.type === 'collapsed' ? 40 : estimatedRowHeight,
+    estimateSize,
+    initialRect: { width: 1000, height: 720 },
+    measureElement: (element, _entry, instance) => {
+      const measured = element.getBoundingClientRect().height;
+      if (measured > 0) return measured;
+      const idx = Number(element.getAttribute('data-index'));
+      return Number.isFinite(idx) ? instance.options.estimateSize(idx) : estimatedRowHeight;
+    },
     overscan: 18,
     enabled: virtualize,
   });
@@ -162,6 +192,7 @@ interface CommentAnchorTarget {
   endLine: number;
   reviewable: boolean;
   anchorContext: string;
+  initialBody?: string;
 }
 
 interface DiffViewerProps {
@@ -251,10 +282,6 @@ export const DiffViewer = memo(function DiffViewer({
   const [expandedRowIndices, setExpandedRowIndices] = useState<Set<number>>(new Set());
   const [selectSide, setSelectSide] = useState<DiffSide | null>(null);
   const [composerTarget, setComposerTarget] = useState<CommentAnchorTarget | null>(null);
-  const [composerBody, setComposerBody] = useState('');
-  const [submitting, setSubmitting] = useState(false);
-  const [editingDraftId, setEditingDraftId] = useState<string | null>(null);
-  const [editingBody, setEditingBody] = useState('');
   const [activeChangeCursor, setActiveChangeCursor] = useState<number>(-1);
   const [collapsedThreads, setCollapsedThreads] = useState<Set<string>>(new Set());
 
@@ -291,7 +318,6 @@ export const DiffViewer = memo(function DiffViewer({
   useEffect(() => {
     setExpandedRowIndices(new Set());
     setComposerTarget(null);
-    setComposerBody('');
     setActiveChangeCursor(-1);
     setSelectedCode(null);
     setExplainOpen(false);
@@ -300,16 +326,35 @@ export const DiffViewer = memo(function DiffViewer({
     lastFullScrollKeyRef.current = null;
   }, [fileSummary.path]);
 
+  const patchFallback = useMemo(() => {
+    if (!fileContent) return null;
+    const kinds = [fileContent.baseKind, fileContent.headKind];
+    if (kinds.includes('binary') || kinds.includes('lfs') || kinds.includes('submodule')) {
+      return null;
+    }
+    const needsFallback =
+      kinds.includes('oversized') ||
+      kinds.includes('inaccessible') ||
+      (fileContent.baseKind !== 'text' && fileContent.headKind !== 'text');
+    if (needsFallback && fileContent.patch) {
+      return fileContent.patch;
+    }
+    return null;
+  }, [fileContent]);
+
   const [workerComputed, setWorkerComputed] = useState<ComputedFileDiff | null>(null);
   const [diffComputing, setDiffComputing] = useState(false);
   const [diffComputeError, setDiffComputeError] = useState<string | null>(null);
   const synchronousFallback = useMemo(() => {
     if (typeof Worker !== 'undefined' || !fileContent) return null;
+    if (patchFallback) {
+      return computePatchOnlyDiff(patchFallback, fileContent.reviewableLines);
+    }
     const baseText = fileContent.baseKind === 'text' ? fileContent.baseContent : null;
     const headText = fileContent.headKind === 'text' ? fileContent.headContent : null;
     if (baseText === null && headText === null) return null;
     return computeFullFileDiff(baseText, headText, fileContent.reviewableLines);
-  }, [fileContent]);
+  }, [fileContent, patchFallback]);
   const computed = typeof Worker === 'undefined' ? synchronousFallback : workerComputed;
 
   useEffect(() => {
@@ -327,7 +372,7 @@ export const DiffViewer = memo(function DiffViewer({
     }
     const baseText = fileContent.baseKind === 'text' ? fileContent.baseContent : null;
     const headText = fileContent.headKind === 'text' ? fileContent.headContent : null;
-    if (baseText === null && headText === null) {
+    if (!patchFallback && baseText === null && headText === null) {
       setWorkerComputed(null);
       setDiffComputing(false);
       setDiffComputeError(null);
@@ -342,7 +387,7 @@ export const DiffViewer = memo(function DiffViewer({
       baseText,
       headText,
       fileContent.reviewableLines,
-      fileContent.languageHint,
+      patchFallback,
     ).then(
       (result) => {
         if (!active) return;
@@ -358,7 +403,7 @@ export const DiffViewer = memo(function DiffViewer({
     return () => {
       active = false;
     };
-  }, [fileContent]);
+  }, [fileContent, patchFallback]);
 
   // Index existing threads and local drafts by side + endLine for O(1) inline lookup
   const threadsByLine = useMemo(() => {
@@ -427,6 +472,10 @@ export const DiffViewer = memo(function DiffViewer({
 
     const scroll = scrollRef.current;
     window.requestAnimationFrame(() => {
+      if (matchingRowIdx >= 0 && rowNavigationRef.current) {
+        rowNavigationRef.current(matchingRowIdx, 'smooth');
+        return;
+      }
       const el = scroll?.querySelector(`[data-line-key="${targetSide}:${targetLine}"]`);
       if (el) {
         centerInDiff(scroll, el, 'smooth');
@@ -766,66 +815,56 @@ export const DiffViewer = memo(function DiffViewer({
     await handleCopyText(selection, 'code selection');
   };
 
-  const openCommentTarget = (
-    side: DiffSide,
-    line: number,
-    reviewable: boolean,
-    lineText: string,
-    shiftKey: boolean,
-  ) => {
-    if (
-      shiftKey &&
-      composerTarget &&
-      composerTarget.side === side &&
-      composerTarget.reviewable &&
-      reviewable
-    ) {
-      const startLine = Math.min(composerTarget.startLine, line);
-      const endLine = Math.max(composerTarget.endLine, line);
-      setComposerTarget({
-        ...composerTarget,
-        startLine,
-        endLine,
+  const openCommentTarget = useCallback(
+    (
+      side: DiffSide,
+      line: number,
+      reviewable: boolean,
+      lineText: string,
+      shiftKey: boolean,
+    ) => {
+      setComposerTarget((prev) => {
+        if (shiftKey && prev && prev.side === side && prev.reviewable && reviewable) {
+          return {
+            ...prev,
+            startLine: Math.min(prev.startLine, line),
+            endLine: Math.max(prev.endLine, line),
+          };
+        }
+        return {
+          side,
+          startLine: line,
+          endLine: line,
+          reviewable,
+          anchorContext: lineText.slice(0, 200),
+        };
       });
-      return;
-    }
+    },
+    [],
+  );
 
-    setComposerTarget({
-      side,
-      startLine: line,
-      endLine: line,
-      reviewable,
-      anchorContext: lineText.slice(0, 200),
-    });
-    setComposerBody('');
-  };
-
-  const handleSaveComposer = async () => {
-    if (!composerTarget || !composerBody.trim()) return;
-    setSubmitting(true);
-    try {
-      if (composerTarget.reviewable) {
+  const handleSaveComposer = useCallback(
+    async (target: CommentAnchorTarget, trimmedBody: string) => {
+      if (target.reviewable) {
         await onCreateInlineDraft({
           path: fileSummary.path,
-          side: composerTarget.side,
-          startLine: composerTarget.startLine,
-          endLine: composerTarget.endLine,
-          anchorContext: composerTarget.anchorContext,
-          body: composerBody.trim(),
+          side: target.side,
+          startLine: target.startLine,
+          endLine: target.endLine,
+          anchorContext: target.anchorContext,
+          body: trimmedBody,
         });
       } else {
-        const lineRef = `${fileContent?.permalinkUrl ?? fileSummary.path}#L${composerTarget.endLine}`;
-        const formatted = `Regarding [\`${fileSummary.path}:${composerTarget.endLine}\`](${lineRef}):\n\n${composerBody.trim()}`;
+        const lineRef = `${fileContent?.permalinkUrl ?? fileSummary.path}#L${target.endLine}`;
+        const formatted = `Regarding [\`${fileSummary.path}:${target.endLine}\`](${lineRef}):\n\n${trimmedBody}`;
         await onCreateGeneralDraft(formatted);
       }
       setComposerTarget(null);
-      setComposerBody('');
-    } finally {
-      setSubmitting(false);
-    }
-  };
+    },
+    [fileSummary.path, fileContent?.permalinkUrl, onCreateInlineDraft, onCreateGeneralDraft],
+  );
 
-  const expandRange = (startIdx: number, endIdx: number, count?: number) => {
+  const expandRange = useCallback((startIdx: number, endIdx: number, count?: number) => {
     setExpandedRowIndices((prev) => {
       const next = new Set(prev);
       const limit = count ? Math.min(endIdx, startIdx + count - 1) : endIdx;
@@ -834,7 +873,7 @@ export const DiffViewer = memo(function DiffViewer({
       }
       return next;
     });
-  };
+  }, []);
 
   const isLineCited = useCallback(
     (side: DiffSide, line: number | null): boolean => {
@@ -864,289 +903,155 @@ export const DiffViewer = memo(function DiffViewer({
     [waypointSpotlight, fileSummary.path],
   );
 
-  const isLineSelectedForComment = (side: DiffSide, line: number | null): boolean => {
-    if (!line || !composerTarget || composerTarget.side !== side) return false;
-    return line >= composerTarget.startLine && line <= composerTarget.endLine;
-  };
+  const isLineSelectedForComment = useCallback(
+    (side: DiffSide, line: number | null): boolean => {
+      if (!line || !composerTarget || composerTarget.side !== side) return false;
+      return line >= composerTarget.startLine && line <= composerTarget.endLine;
+    },
+    [composerTarget],
+  );
 
-  const toggleThreadCollapse = (id: string) => {
+  const hasInlineContent = useCallback(
+    (side: DiffSide, line: number | null): boolean =>
+      line !== null &&
+      (threadsByLine.has(`${side}:${line}`) || draftsByLine.has(`${side}:${line}`)),
+    [threadsByLine, draftsByLine],
+  );
+
+  const toggleThreadCollapse = useCallback((id: string) => {
     setCollapsedThreads((prev) => {
       const next = new Set(prev);
       if (next.has(id)) next.delete(id);
       else next.add(id);
       return next;
     });
-  };
+  }, []);
 
-  const renderInlineSlotContent = (keys: Array<{ side: DiffSide; line: number }>) => {
-    const slotThreads: ReviewThread[] = [];
-    const slotDrafts: DraftComment[] = [];
-    let showComposerHere = false;
-
-    for (const k of keys) {
-      const key = `${k.side}:${k.line}`;
-      const tList = threadsByLine.get(key);
-      if (tList) slotThreads.push(...tList);
-      const dList = draftsByLine.get(key);
-      if (dList) slotDrafts.push(...dList);
-      if (composerTarget && composerTarget.side === k.side && composerTarget.endLine === k.line) {
-        showComposerHere = true;
+  const hasSlotAtKeys = useCallback(
+    (keys: Array<{ side: DiffSide; line: number }>): boolean => {
+      for (const k of keys) {
+        const key = `${k.side}:${k.line}`;
+        if (threadsByLine.has(key) || draftsByLine.has(key)) return true;
+        if (composerTarget && composerTarget.side === k.side && composerTarget.endLine === k.line) {
+          return true;
+        }
       }
-    }
+      return false;
+    },
+    [threadsByLine, draftsByLine, composerTarget],
+  );
 
-    if (slotThreads.length === 0 && slotDrafts.length === 0 && !showComposerHere) {
-      return null;
-    }
+  const renderInlineSlotContent = useCallback(
+    (keys: Array<{ side: DiffSide; line: number }>) => {
+      const slotThreads: ReviewThread[] = [];
+      const slotDrafts: DraftComment[] = [];
+      let showComposerHere = false;
 
-    return (
-      <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
-        {slotThreads.map((thread) => {
-          const isCollapsed = collapsedThreads.has(thread.id);
-          return (
-            <div key={thread.id} className="inline-thread-card">
-              <div className="inline-thread-header">
-                <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
-                  <span style={{ fontWeight: 600 }}>
-                    {thread.comments[0]?.author ?? 'Reviewer'}
-                  </span>
-                  <span className="pill pill-neutral mono" style={{ fontSize: 10.5 }}>
-                    {thread.side} L{thread.startLine && thread.startLine !== thread.line ? `${thread.startLine}-${thread.line}` : thread.line ?? thread.originalLine}
-                  </span>
-                  {thread.isResolved && <span className="pill pill-open">Resolved</span>}
-                  {thread.isOutdated && <span className="pill pill-draft">Outdated</span>}
-                </div>
-                <button
-                  type="button"
-                  className="btn btn-ghost btn-sm"
-                  onClick={() => toggleThreadCollapse(thread.id)}
-                >
-                  {isCollapsed ? `Show (${thread.comments.length})` : 'Collapse'}
-                </button>
-              </div>
-              {!isCollapsed &&
-                thread.comments.map((comment) => (
-                  <div key={comment.id} className="inline-thread-comment">
-                    <div
-                      style={{
-                        display: 'flex',
-                        justifyContent: 'space-between',
-                        fontSize: 11.5,
-                        color: 'var(--text-muted)',
-                        marginBottom: 4,
-                      }}
-                    >
-                      <strong style={{ color: 'var(--text-primary)' }}>{comment.author}</strong>
-                      <span>{new Date(comment.createdAt).toLocaleString()}</span>
-                    </div>
-                    <MarkdownView content={comment.body} />
+      for (const k of keys) {
+        const key = `${k.side}:${k.line}`;
+        const tList = threadsByLine.get(key);
+        if (tList) slotThreads.push(...tList);
+        const dList = draftsByLine.get(key);
+        if (dList) slotDrafts.push(...dList);
+        if (composerTarget && composerTarget.side === k.side && composerTarget.endLine === k.line) {
+          showComposerHere = true;
+        }
+      }
+
+      if (slotThreads.length === 0 && slotDrafts.length === 0 && !showComposerHere) {
+        return null;
+      }
+
+      return (
+        <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
+          {slotThreads.map((thread) => {
+            const isCollapsed = collapsedThreads.has(thread.id);
+            return (
+              <div key={thread.id} className="inline-thread-card">
+                <div className="inline-thread-header">
+                  <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+                    <span style={{ fontWeight: 600 }}>
+                      {thread.comments[0]?.author ?? 'Reviewer'}
+                    </span>
+                    <span className="pill pill-neutral mono" style={{ fontSize: 10.5 }}>
+                      {thread.side} L{thread.startLine && thread.startLine !== thread.line ? `${thread.startLine}-${thread.line}` : thread.line ?? thread.originalLine}
+                    </span>
+                    {thread.isResolved && <span className="pill pill-open">Resolved</span>}
+                    {thread.isOutdated && <span className="pill pill-draft">Outdated</span>}
                   </div>
-                ))}
-            </div>
-          );
-        })}
-
-        {slotDrafts.map((draft) => {
-          const isEditing = editingDraftId === draft.id;
-          return (
-            <div key={draft.id} className="inline-thread-card inline-draft-card">
-              <div className="inline-thread-header">
-                <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
-                  <span className="pill" style={{ background: 'var(--accent)', color: 'var(--text-inverse)' }}>
-                    Local Draft
-                  </span>
-                  <span className="mono muted" style={{ fontSize: 11.5 }}>
-                    {draft.side} L
-                    {draft.startLine && draft.endLine && draft.startLine !== draft.endLine
-                      ? `${draft.startLine}-${draft.endLine}`
-                      : draft.endLine}
-                  </span>
-                </div>
-                <div style={{ display: 'flex', gap: 4 }}>
                   <button
                     type="button"
                     className="btn btn-ghost btn-sm"
-                    onClick={() => {
-                      setEditingDraftId(draft.id);
-                      setEditingBody(draft.body);
-                    }}
+                    onClick={() => toggleThreadCollapse(thread.id)}
                   >
-                    <Pencil size={12} /> Edit
-                  </button>
-                  <button
-                    type="button"
-                    className="btn btn-ghost btn-sm"
-                    onClick={() => void onDeleteDraft(draft.id)}
-                  >
-                    <Trash2 size={12} /> Delete
+                    {isCollapsed ? `Show (${thread.comments.length})` : 'Collapse'}
                   </button>
                 </div>
-              </div>
-              <div className="inline-thread-comment">
-                {isEditing ? (
-                  <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
-                    <textarea
-                      className="textarea"
-                      value={editingBody}
-                      onChange={(e) => setEditingBody(e.target.value)}
-                      autoFocus
-                    />
-                    <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 6 }}>
-                      <button
-                        type="button"
-                        className="btn btn-sm"
-                        onClick={() => setEditingDraftId(null)}
-                      >
-                        Cancel
-                      </button>
-                      <button
-                        type="button"
-                        className="btn btn-primary btn-sm"
-                        disabled={!editingBody.trim()}
-                        onClick={async () => {
-                          await onUpdateDraft(draft.id, editingBody.trim());
-                          setEditingDraftId(null);
+                {!isCollapsed &&
+                  thread.comments.map((comment) => (
+                    <div key={comment.id} className="inline-thread-comment">
+                      <div
+                        style={{
+                          display: 'flex',
+                          justifyContent: 'space-between',
+                          fontSize: 11.5,
+                          color: 'var(--text-muted)',
+                          marginBottom: 4,
                         }}
                       >
-                        Save draft
-                      </button>
+                        <strong style={{ color: 'var(--text-primary)' }}>{comment.author}</strong>
+                        <span>{new Date(comment.createdAt).toLocaleString()}</span>
+                      </div>
+                      <MarkdownView content={comment.body} />
                     </div>
-                  </div>
-                ) : (
-                  <MarkdownView content={draft.body} />
-                )}
+                  ))}
               </div>
-            </div>
-          );
-        })}
+            );
+          })}
 
-        {showComposerHere && composerTarget && (
-          <div className="inline-thread-card inline-draft-card">
-            <div className="inline-thread-header">
-              <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
-                <strong>
-                  {composerTarget.reviewable ? 'New inline draft comment' : 'General PR comment (with permalink)'}
-                </strong>
-                <span className="pill pill-neutral mono" style={{ fontSize: 11 }}>
-                  {composerTarget.side} L
-                  {composerTarget.startLine !== composerTarget.endLine
-                    ? `${composerTarget.startLine}-${composerTarget.endLine}`
-                    : composerTarget.endLine}
-                </span>
-              </div>
-              <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
-                {onExplainSelection && (
-                  <button
-                    type="button"
-                    className="btn btn-sm btn-ghost"
-                    onClick={() => {
-                      const code = sliceLinesFromContent(
-                        fileContent,
-                        composerTarget.side,
-                        composerTarget.startLine,
-                        composerTarget.endLine,
-                        composerTarget.anchorContext,
-                      );
-                      openExplainForRange({
-                        path: fileSummary.path,
-                        side: composerTarget.side,
-                        startLine: composerTarget.startLine,
-                        endLine: composerTarget.endLine,
-                        selectedCode: code,
-                      });
-                    }}
-                  >
-                    <Sparkles size={12} /> Explain lines
-                  </button>
-                )}
-                {onAskInChat && (
-                  <button
-                    type="button"
-                    className="btn btn-sm btn-ghost"
-                    onClick={() => {
-                      const code = sliceLinesFromContent(
-                        fileContent,
-                        composerTarget.side,
-                        composerTarget.startLine,
-                        composerTarget.endLine,
-                        composerTarget.anchorContext,
-                      );
-                      onAskInChat({
-                        path: fileSummary.path,
-                        side: composerTarget.side,
-                        startLine: composerTarget.startLine,
-                        endLine: composerTarget.endLine,
-                        selectedCode: code,
-                      });
-                    }}
-                  >
-                    <Bot size={12} /> Ask in Chat
-                  </button>
-                )}
-                {composerTarget.reviewable && (
-                  <span className="muted" style={{ fontSize: 11 }}>
-                    Tip: Shift-click another line for a range
-                  </span>
-                )}
-              </div>
-            </div>
-            <div className="inline-thread-comment" style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
-              {!composerTarget.reviewable && (
-                <div className="banner banner-warning" style={{ padding: '7px 10px' }}>
-                  <span>
-                    Line {composerTarget.endLine} is outside GitHub&apos;s diff hunks, so GitHub does not
-                    accept an inline review comment here. Saving will add a general review comment
-                    referencing this line&apos;s permalink instead.
-                  </span>
-                </div>
-              )}
-              <textarea
-                className="textarea"
-                placeholder="Write your review comment (Markdown supported). Saved locally until you explicitly publish..."
-                value={composerBody}
-                onChange={(e) => setComposerBody(e.target.value)}
-                onKeyDown={(e) => {
-                  if ((e.metaKey || e.ctrlKey) && e.key === 'Enter') {
-                    e.preventDefault();
-                    void handleSaveComposer();
-                  } else if (e.key === 'Escape') {
-                    setComposerTarget(null);
-                  }
-                }}
-                autoFocus
-              />
-              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
-                <span className="muted" style={{ fontSize: 11.5 }}>
-                  Saved locally to SQLite · never auto-published · <span className="kbd">⌘/Ctrl+Enter</span>
-                </span>
-                <div style={{ display: 'flex', gap: 6 }}>
-                  <button
-                    type="button"
-                    className="btn btn-sm"
-                    onClick={() => setComposerTarget(null)}
-                  >
-                    Cancel
-                  </button>
-                  <button
-                    type="button"
-                    className="btn btn-primary btn-sm"
-                    disabled={submitting || !composerBody.trim()}
-                    onClick={() => void handleSaveComposer()}
-                  >
-                    <Check size={13} />
-                    {composerTarget.reviewable ? 'Add draft comment' : 'Add general draft'}
-                  </button>
-                </div>
-              </div>
-            </div>
-          </div>
-        )}
-      </div>
-    );
-  };
+          {slotDrafts.map((draft) => (
+            <InlineDraftCard
+              key={draft.id}
+              draft={draft}
+              onUpdateDraft={onUpdateDraft}
+              onDeleteDraft={onDeleteDraft}
+            />
+          ))}
 
-  const splitBlocks = useMemo(() => {
+          {showComposerHere && composerTarget && (
+            <InlineComposerCard
+              target={composerTarget}
+              filePath={fileSummary.path}
+              fileContent={fileContent}
+              onSave={handleSaveComposer}
+              onCancel={() => setComposerTarget(null)}
+              onExplainSelection={onExplainSelection ? openExplainForRange : undefined}
+              onAskInChat={onAskInChat}
+            />
+          )}
+        </div>
+      );
+    },
+    [
+      threadsByLine,
+      draftsByLine,
+      composerTarget,
+      collapsedThreads,
+      toggleThreadCollapse,
+      onUpdateDraft,
+      onDeleteDraft,
+      fileSummary.path,
+      fileContent,
+      handleSaveComposer,
+      onExplainSelection,
+      openExplainForRange,
+      onAskInChat,
+    ],
+  );
+
+  const splitBlocks = useMemo((): TableBlock<SplitDiffRow>[] => {
     if (!computed) return [];
-    return buildDisplayBlocks(
+    const displayBlocks = buildDisplayBlocks(
       computed.split,
       fileScopeMode,
       (row) => {
@@ -1159,11 +1064,29 @@ export const DiffViewer = memo(function DiffViewer({
       },
       expandedRowIndices,
     );
-  }, [computed, fileScopeMode, threadsByLine, draftsByLine, expandedRowIndices, isLineCited, isLineWaypointed]);
+    const out: TableBlock<SplitDiffRow>[] = [];
+    for (const block of displayBlocks) {
+      out.push(block);
+      if (block.type === 'row') {
+        const keys: Array<{ side: DiffSide; line: number }> = [];
+        if (block.row.left.line !== null) keys.push({ side: 'LEFT', line: block.row.left.line });
+        if (block.row.right.line !== null) keys.push({ side: 'RIGHT', line: block.row.right.line });
+        if (keys.length > 0 && hasSlotAtKeys(keys)) {
+          out.push({
+            type: 'slot',
+            id: `slot-split-${block.row.index}`,
+            anchorRowIndex: block.row.index,
+            keys,
+          });
+        }
+      }
+    }
+    return out;
+  }, [computed, fileScopeMode, threadsByLine, draftsByLine, expandedRowIndices, isLineCited, isLineWaypointed, hasSlotAtKeys]);
 
-  const unifiedBlocks = useMemo(() => {
+  const unifiedBlocks = useMemo((): TableBlock<UnifiedDiffRow>[] => {
     if (!computed) return [];
-    return buildDisplayBlocks(
+    const displayBlocks = buildDisplayBlocks(
       computed.unified,
       fileScopeMode,
       (row) => {
@@ -1176,10 +1099,33 @@ export const DiffViewer = memo(function DiffViewer({
       },
       expandedRowIndices,
     );
-  }, [computed, fileScopeMode, threadsByLine, draftsByLine, expandedRowIndices, isLineCited, isLineWaypointed]);
+    const out: TableBlock<UnifiedDiffRow>[] = [];
+    for (const block of displayBlocks) {
+      out.push(block);
+      if (block.type === 'row') {
+        const row = block.row;
+        const keys: Array<{ side: DiffSide; line: number }> = [];
+        if (row.oldLine !== null && row.kind === 'removed') {
+          keys.push({ side: 'LEFT', line: row.oldLine });
+        } else {
+          if (row.oldLine !== null) keys.push({ side: 'LEFT', line: row.oldLine });
+          if (row.newLine !== null) keys.push({ side: 'RIGHT', line: row.newLine });
+        }
+        if (keys.length > 0 && hasSlotAtKeys(keys)) {
+          out.push({
+            type: 'slot',
+            id: `slot-uni-${row.index}`,
+            anchorRowIndex: row.index,
+            keys,
+          });
+        }
+      }
+    }
+    return out;
+  }, [computed, fileScopeMode, threadsByLine, draftsByLine, expandedRowIndices, isLineCited, isLineWaypointed, hasSlotAtKeys]);
 
   const nonTextReason = useMemo(() => {
-    if (!fileContent) return null;
+    if (!fileContent || patchFallback) return null;
     const kinds = [fileContent.baseKind, fileContent.headKind];
     if (kinds.includes('binary')) {
       return {
@@ -1212,9 +1158,16 @@ export const DiffViewer = memo(function DiffViewer({
       };
     }
     return null;
-  }, [fileContent]);
+  }, [fileContent, patchFallback]);
+
+  const activeBlockCount = diffViewMode === 'split' ? splitBlocks.length : unifiedBlocks.length;
+  const virtualizeDiff = Boolean(computed && activeBlockCount > 200);
 
   useEffect(() => {
+    if (virtualizeDiff) {
+      setPaddingRows(0);
+      return;
+    }
     const scroll = scrollRef.current;
     const body = contentBodyRef.current;
     if (!scroll || !body) {
@@ -1235,21 +1188,14 @@ export const DiffViewer = memo(function DiffViewer({
     observer.observe(scroll);
     observer.observe(body);
     return () => observer.disconnect();
-  }, [codeFontSize, computed, diffViewMode, error, isLoading, nonTextReason, splitBlocks, unifiedBlocks, composerTarget, collapsedThreads]);
+  }, [virtualizeDiff, codeFontSize, computed, diffViewMode, error, isLoading, nonTextReason, splitBlocks, unifiedBlocks, composerTarget, collapsedThreads]);
 
-  const lastLines = computed?.unified.reduce(
-    (last, row) => ({
-      left: Math.max(last.left, row.oldLine ?? 0),
-      right: Math.max(last.right, row.newLine ?? 0),
-    }),
-    { left: 0, right: 0 },
-  ) ?? { left: 0, right: 0 };
-  const virtualizeDiff = Boolean(
-    computed &&
-      computed.totalLines > 600 &&
-      threads.length === 0 &&
-      drafts.length === 0 &&
-      !composerTarget,
+  const lastLines = useMemo(
+    () =>
+      computed
+        ? { left: computed.lastLeftLine, right: computed.lastRightLine }
+        : { left: 0, right: 0 },
+    [computed],
   );
   const fillBackground =
     fileSummary.status === 'added' || fileSummary.status === 'removed'
@@ -1490,6 +1436,19 @@ export const DiffViewer = memo(function DiffViewer({
         </div>
       </div>
 
+      {/* Patch-only fallback banner when full file content wasn't available from GitHub */}
+      {computed?.patchOnly && (
+        <div
+          className="banner banner-info"
+          style={{ borderRadius: 0, borderLeft: 'none', borderRight: 'none' }}
+        >
+          <span>
+            Showing unified patch hunks only — full file content was unavailable at one or both
+            revisions. Link the local repository in Settings for instant full-file diffs.
+          </span>
+        </div>
+      )}
+
       {/* Truncated patch disclosure banner */}
       {fileSummary.isTruncatedPatch && (
         <div
@@ -1578,10 +1537,7 @@ export const DiffViewer = memo(function DiffViewer({
             isLineCited={isLineCited}
             isLineWaypointed={isLineWaypointed}
             isLineSelected={isLineSelectedForComment}
-            hasInlineContent={(side, line) =>
-              line !== null &&
-              (threadsByLine.has(`${side}:${line}`) || draftsByLine.has(`${side}:${line}`))
-            }
+            hasInlineContent={hasInlineContent}
             onClickComment={openCommentTarget}
             onExpandRange={expandRange}
             renderSlot={renderInlineSlotContent}
@@ -1601,10 +1557,7 @@ export const DiffViewer = memo(function DiffViewer({
             isLineCited={isLineCited}
             isLineWaypointed={isLineWaypointed}
             isLineSelected={isLineSelectedForComment}
-            hasInlineContent={(side, line) =>
-              line !== null &&
-              (threadsByLine.has(`${side}:${line}`) || draftsByLine.has(`${side}:${line}`))
-            }
+            hasInlineContent={hasInlineContent}
             onClickComment={openCommentTarget}
             onExpandRange={expandRange}
             renderSlot={renderInlineSlotContent}
@@ -1677,8 +1630,8 @@ export const DiffViewer = memo(function DiffViewer({
               endLine: selectedCode.endLine,
               reviewable,
               anchorContext: selectedCode.selectedCode.slice(0, 200),
+              initialBody: summaryText,
             });
-            setComposerBody(summaryText);
             setExplainOpen(false);
           }}
           onClose={() => setExplainOpen(false)}
@@ -1688,7 +1641,250 @@ export const DiffViewer = memo(function DiffViewer({
   );
 });
 
-function SplitDiffTable({
+const InlineDraftCard = memo(function InlineDraftCard({
+  draft,
+  onUpdateDraft,
+  onDeleteDraft,
+}: {
+  draft: DraftComment;
+  onUpdateDraft: (draftId: string, body: string) => Promise<void>;
+  onDeleteDraft: (draftId: string) => Promise<void>;
+}) {
+  const [isEditing, setIsEditing] = useState(false);
+  const [editBody, setEditBody] = useState(draft.body);
+
+  return (
+    <div className="inline-thread-card inline-draft-card">
+      <div className="inline-thread-header">
+        <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+          <span className="pill" style={{ background: 'var(--accent)', color: 'var(--text-inverse)' }}>
+            Local Draft
+          </span>
+          <span className="mono muted" style={{ fontSize: 11.5 }}>
+            {draft.side} L
+            {draft.startLine && draft.endLine && draft.startLine !== draft.endLine
+              ? `${draft.startLine}-${draft.endLine}`
+              : draft.endLine}
+          </span>
+        </div>
+        <div style={{ display: 'flex', gap: 4 }}>
+          <button
+            type="button"
+            className="btn btn-ghost btn-sm"
+            onClick={() => {
+              setEditBody(draft.body);
+              setIsEditing(true);
+            }}
+          >
+            <Pencil size={12} /> Edit
+          </button>
+          <button
+            type="button"
+            className="btn btn-ghost btn-sm"
+            onClick={() => void onDeleteDraft(draft.id)}
+          >
+            <Trash2 size={12} /> Delete
+          </button>
+        </div>
+      </div>
+      <div className="inline-thread-comment">
+        {isEditing ? (
+          <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
+            <textarea
+              className="textarea"
+              value={editBody}
+              onChange={(e) => setEditBody(e.target.value)}
+              autoFocus
+            />
+            <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 6 }}>
+              <button
+                type="button"
+                className="btn btn-sm"
+                onClick={() => setIsEditing(false)}
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                className="btn btn-primary btn-sm"
+                disabled={!editBody.trim()}
+                onClick={async () => {
+                  await onUpdateDraft(draft.id, editBody.trim());
+                  setIsEditing(false);
+                }}
+              >
+                Save draft
+              </button>
+            </div>
+          </div>
+        ) : (
+          <MarkdownView content={draft.body} />
+        )}
+      </div>
+    </div>
+  );
+});
+
+const InlineComposerCard = memo(function InlineComposerCard({
+  target,
+  filePath,
+  fileContent,
+  onSave,
+  onCancel,
+  onExplainSelection,
+  onAskInChat,
+}: {
+  target: CommentAnchorTarget;
+  filePath: string;
+  fileContent: FileContentPayload | undefined;
+  onSave: (target: CommentAnchorTarget, trimmedBody: string) => Promise<void>;
+  onCancel: () => void;
+  onExplainSelection?: (range: SelectedCodeRange) => void;
+  onAskInChat?: (range: SelectedCodeRange) => void;
+}) {
+  const [body, setBody] = useState(target.initialBody ?? '');
+  const [submitting, setSubmitting] = useState(false);
+
+  useEffect(() => {
+    setBody(target.initialBody ?? '');
+  }, [target.side, target.endLine, target.initialBody]);
+
+  const handleSubmit = async () => {
+    const trimmed = body.trim();
+    if (!trimmed || submitting) return;
+    setSubmitting(true);
+    try {
+      await onSave(target, trimmed);
+      setBody('');
+    } finally {
+      setSubmitting(false);
+    }
+  };
+
+  return (
+    <div className="inline-thread-card inline-draft-card">
+      <div className="inline-thread-header">
+        <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+          <strong>
+            {target.reviewable ? 'New inline draft comment' : 'General PR comment (with permalink)'}
+          </strong>
+          <span className="pill pill-neutral mono" style={{ fontSize: 11 }}>
+            {target.side} L
+            {target.startLine !== target.endLine
+              ? `${target.startLine}-${target.endLine}`
+              : target.endLine}
+          </span>
+        </div>
+        <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+          {onExplainSelection && (
+            <button
+              type="button"
+              className="btn btn-sm btn-ghost"
+              onClick={() => {
+                const code = sliceLinesFromContent(
+                  fileContent,
+                  target.side,
+                  target.startLine,
+                  target.endLine,
+                  target.anchorContext,
+                );
+                onExplainSelection({
+                  path: filePath,
+                  side: target.side,
+                  startLine: target.startLine,
+                  endLine: target.endLine,
+                  selectedCode: code,
+                });
+              }}
+            >
+              <Sparkles size={12} /> Explain lines
+            </button>
+          )}
+          {onAskInChat && (
+            <button
+              type="button"
+              className="btn btn-sm btn-ghost"
+              onClick={() => {
+                const code = sliceLinesFromContent(
+                  fileContent,
+                  target.side,
+                  target.startLine,
+                  target.endLine,
+                  target.anchorContext,
+                );
+                onAskInChat({
+                  path: filePath,
+                  side: target.side,
+                  startLine: target.startLine,
+                  endLine: target.endLine,
+                  selectedCode: code,
+                });
+              }}
+            >
+              <Bot size={12} /> Ask in Chat
+            </button>
+          )}
+          {target.reviewable && (
+            <span className="muted" style={{ fontSize: 11 }}>
+              Tip: Shift-click another line for a range
+            </span>
+          )}
+        </div>
+      </div>
+      <div className="inline-thread-comment" style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
+        {!target.reviewable && (
+          <div className="banner banner-warning" style={{ padding: '7px 10px' }}>
+            <span>
+              Line {target.endLine} is outside GitHub&apos;s diff hunks, so GitHub does not
+              accept an inline review comment here. Saving will add a general review comment
+              referencing this line&apos;s permalink instead.
+            </span>
+          </div>
+        )}
+        <textarea
+          className="textarea"
+          placeholder="Write your review comment (Markdown supported). Saved locally until you explicitly publish..."
+          value={body}
+          onChange={(e) => setBody(e.target.value)}
+          onKeyDown={(e) => {
+            if ((e.metaKey || e.ctrlKey) && e.key === 'Enter') {
+              e.preventDefault();
+              void handleSubmit();
+            } else if (e.key === 'Escape') {
+              onCancel();
+            }
+          }}
+          autoFocus
+        />
+        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+          <span className="muted" style={{ fontSize: 11.5 }}>
+            Saved locally to SQLite · never auto-published · <span className="kbd">⌘/Ctrl+Enter</span>
+          </span>
+          <div style={{ display: 'flex', gap: 6 }}>
+            <button
+              type="button"
+              className="btn btn-sm"
+              onClick={onCancel}
+            >
+              Cancel
+            </button>
+            <button
+              type="button"
+              className="btn btn-primary btn-sm"
+              disabled={submitting || !body.trim()}
+              onClick={() => void handleSubmit()}
+            >
+              <Check size={13} />
+              {target.reviewable ? 'Add draft comment' : 'Add general draft'}
+            </button>
+          </div>
+        </div>
+      </div>
+    </div>
+  );
+});
+
+const SplitDiffTable = memo(function SplitDiffTable({
   scrollRef,
   navigationRef,
   virtualize,
@@ -1729,7 +1925,7 @@ function SplitDiffTable({
   isResizingSplit: boolean;
   onStartSplitResize: (e: React.PointerEvent<HTMLTableCellElement>) => void;
   onResetSplit: () => void;
-  blocks: ReturnType<typeof buildDisplayBlocks<SplitDiffRow>>;
+  blocks: TableBlock<SplitDiffRow>[];
   languageHint: string;
   selectSide: DiffSide | null;
   onSelectSide: (side: DiffSide) => void;
@@ -1753,6 +1949,7 @@ function SplitDiffTable({
   const endPadding = virtualItems
     ? Math.max(0, virtualizer.getTotalSize() - (virtualItems.at(-1)?.end ?? 0))
     : 0;
+  const measureRef = virtualize ? virtualizer.measureElement : undefined;
 
   const fixedTotal = 188; // left gutters (24+48+18=90) + handle (8) + right gutters (90)
   const measuredWidth = containerWidth > 0 ? containerWidth : 1000;
@@ -1787,7 +1984,7 @@ function SplitDiffTable({
           const block = blocks[blockIndex]!;
           if (block.type === 'collapsed') {
             return (
-              <tr key={block.id} className="diff-hunk-row">
+              <tr key={block.id} data-index={blockIndex} ref={measureRef} className="diff-hunk-row">
                 <td colSpan={9}>
                   <div className="diff-expander-bar">
                     <UnfoldVertical size={13} />
@@ -1812,6 +2009,16 @@ function SplitDiffTable({
             );
           }
 
+          if (block.type === 'slot') {
+            const slot = renderSlot(block.keys);
+            if (!slot) return null;
+            return (
+              <tr key={block.id} data-index={blockIndex} ref={measureRef} className="diff-inline-slot">
+                <td colSpan={9}>{slot}</td>
+              </tr>
+            );
+          }
+
           const row = block.row;
           const cited =
             isLineCited('LEFT', row.left.line) || isLineCited('RIGHT', row.right.line);
@@ -1820,166 +2027,159 @@ function SplitDiffTable({
           const selected =
             isLineSelected('LEFT', row.left.line) || isLineSelected('RIGHT', row.right.line);
 
-          const slotKeys: Array<{ side: DiffSide; line: number }> = [];
-          if (row.left.line !== null) slotKeys.push({ side: 'LEFT', line: row.left.line });
-          if (row.right.line !== null) slotKeys.push({ side: 'RIGHT', line: row.right.line });
-          const slot = renderSlot(slotKeys);
-
           const rowClass = `${cited ? 'diff-row-cited' : ''} ${waypointed ? 'diff-row-waypoint' : ''} ${selected ? 'diff-row-selected' : ''}`;
 
           return (
-            <Fragment key={`split-${row.index}`}>
-              <tr className={rowClass} data-row-index={row.index}>
-                {/* LEFT side */}
-                <td
-                  className={`diff-action-cell ${row.left.kind === 'removed' ? 'diff-gutter-removed' : row.left.kind === 'empty' ? 'diff-cell-empty' : ''}`}
-                  data-line-key={row.left.line ? `LEFT:${row.left.line}` : undefined}
-                >
-                  {row.left.line !== null && (
-                    <button
-                      type="button"
-                      className={`diff-add-comment-btn ${row.left.reviewable ? '' : 'non-reviewable'} ${hasInlineContent('LEFT', row.left.line) ? 'has-comments' : ''}`}
-                      title={
-                        row.left.reviewable
-                          ? `Comment on old line ${row.left.line} (Shift-click to select range)`
-                          : `Reference old line ${row.left.line} in general comment`
-                      }
-                      aria-label={`Comment on left line ${row.left.line}`}
-                      onClick={(e) =>
-                        onClickComment(
-                          'LEFT',
-                          row.left.line!,
-                          row.left.reviewable,
-                          row.left.text,
-                          e.shiftKey,
-                        )
-                      }
-                    >
-                      {row.left.reviewable ? '+' : <MessageSquarePlus size={11} />}
-                    </button>
-                  )}
-                </td>
-                <td
-                  className={`diff-ln ${row.left.kind === 'removed' ? 'diff-gutter-removed' : row.left.kind === 'empty' ? 'diff-cell-empty' : ''}`}
-                  onClick={(e) => {
-                    if (row.left.line !== null) {
+            <tr
+              key={`split-${row.index}`}
+              data-index={blockIndex}
+              ref={measureRef}
+              className={rowClass}
+              data-row-index={row.index}
+            >
+              {/* LEFT side */}
+              <td
+                className={`diff-action-cell ${row.left.kind === 'removed' ? 'diff-gutter-removed' : row.left.kind === 'empty' ? 'diff-cell-empty' : ''}`}
+                data-line-key={row.left.line ? `LEFT:${row.left.line}` : undefined}
+              >
+                {row.left.line !== null && (
+                  <button
+                    type="button"
+                    className={`diff-add-comment-btn ${row.left.reviewable ? '' : 'non-reviewable'} ${hasInlineContent('LEFT', row.left.line) ? 'has-comments' : ''}`}
+                    title={
+                      row.left.reviewable
+                        ? `Comment on old line ${row.left.line} (Shift-click to select range)`
+                        : `Reference old line ${row.left.line} in general comment`
+                    }
+                    aria-label={`Comment on left line ${row.left.line}`}
+                    onClick={(e) =>
                       onClickComment(
                         'LEFT',
-                        row.left.line,
+                        row.left.line!,
                         row.left.reviewable,
                         row.left.text,
                         e.shiftKey,
-                      );
+                      )
                     }
-                  }}
-                >
-                  {row.left.line ?? ''}
-                </td>
-                <td
-                  className={`diff-marker ${row.left.kind === 'removed' ? 'diff-marker-removed' : row.left.kind === 'empty' ? 'diff-cell-empty' : ''}`}
-                >
-                  {row.left.kind === 'removed' ? '-' : ''}
-                </td>
-                <td
-                  className={`diff-code diff-code-left ${row.left.kind === 'removed' ? 'diff-cell-removed' : row.left.kind === 'empty' ? 'diff-cell-empty' : ''}`}
-                  data-code-side={row.left.line !== null ? 'LEFT' : undefined}
-                  data-code-line={row.left.line ?? undefined}
-                  onMouseDown={() => onSelectSide('LEFT')}
-                >
-                  <CodeLineContent
-                    text={row.left.text}
-                    segments={row.left.segments}
-                    wordClass="diff-word-del"
-                    languageHint={languageHint}
-                  />
-                </td>
-
-                {/* Draggable split divider */}
-                <td
-                  className="diff-split-handle"
-                  role="separator"
-                  aria-orientation="vertical"
-                  aria-label="Resize split diff panes"
-                  title="Drag to resize left/right panes (double-click to reset 50/50)"
-                  onPointerDown={onStartSplitResize}
-                  onMouseDown={(e) => {
-                    if (typeof window !== 'undefined' && 'PointerEvent' in window) return;
-                    onStartSplitResize(e as unknown as React.PointerEvent<HTMLTableCellElement>);
-                  }}
-                  onDoubleClick={onResetSplit}
+                  >
+                    {row.left.reviewable ? '+' : <MessageSquarePlus size={11} />}
+                  </button>
+                )}
+              </td>
+              <td
+                className={`diff-ln ${row.left.kind === 'removed' ? 'diff-gutter-removed' : row.left.kind === 'empty' ? 'diff-cell-empty' : ''}`}
+                onClick={(e) => {
+                  if (row.left.line !== null) {
+                    onClickComment(
+                      'LEFT',
+                      row.left.line,
+                      row.left.reviewable,
+                      row.left.text,
+                      e.shiftKey,
+                    );
+                  }
+                }}
+              >
+                {row.left.line ?? ''}
+              </td>
+              <td
+                className={`diff-marker ${row.left.kind === 'removed' ? 'diff-marker-removed' : row.left.kind === 'empty' ? 'diff-cell-empty' : ''}`}
+              >
+                {row.left.kind === 'removed' ? '-' : ''}
+              </td>
+              <td
+                className={`diff-code diff-code-left ${row.left.kind === 'removed' ? 'diff-cell-removed' : row.left.kind === 'empty' ? 'diff-cell-empty' : ''}`}
+                data-code-side={row.left.line !== null ? 'LEFT' : undefined}
+                data-code-line={row.left.line ?? undefined}
+                onMouseDown={() => onSelectSide('LEFT')}
+              >
+                <CodeLineContent
+                  text={row.left.text}
+                  segments={row.left.segments}
+                  wordClass="diff-word-del"
+                  languageHint={languageHint}
                 />
+              </td>
 
-                {/* RIGHT side */}
-                <td
-                  className={`diff-action-cell ${row.right.kind === 'added' ? 'diff-gutter-added' : row.right.kind === 'empty' ? 'diff-cell-empty' : ''}`}
-                  data-line-key={row.right.line ? `RIGHT:${row.right.line}` : undefined}
-                >
-                  {row.right.line !== null && (
-                    <button
-                      type="button"
-                      className={`diff-add-comment-btn ${row.right.reviewable ? '' : 'non-reviewable'} ${hasInlineContent('RIGHT', row.right.line) ? 'has-comments' : ''}`}
-                      title={
-                        row.right.reviewable
-                          ? `Comment on new line ${row.right.line} (Shift-click to select range)`
-                          : `Reference new line ${row.right.line} in general comment`
-                      }
-                      aria-label={`Comment on right line ${row.right.line}`}
-                      onClick={(e) =>
-                        onClickComment(
-                          'RIGHT',
-                          row.right.line!,
-                          row.right.reviewable,
-                          row.right.text,
-                          e.shiftKey,
-                        )
-                      }
-                    >
-                      {row.right.reviewable ? '+' : <MessageSquarePlus size={11} />}
-                    </button>
-                  )}
-                </td>
-                <td
-                  className={`diff-ln ${row.right.kind === 'added' ? 'diff-gutter-added' : row.right.kind === 'empty' ? 'diff-cell-empty' : ''}`}
-                  onClick={(e) => {
-                    if (row.right.line !== null) {
+              {/* Draggable split divider */}
+              <td
+                className="diff-split-handle"
+                role="separator"
+                aria-orientation="vertical"
+                aria-label="Resize split diff panes"
+                title="Drag to resize left/right panes (double-click to reset 50/50)"
+                onPointerDown={onStartSplitResize}
+                onMouseDown={(e) => {
+                  if (typeof window !== 'undefined' && 'PointerEvent' in window) return;
+                  onStartSplitResize(e as unknown as React.PointerEvent<HTMLTableCellElement>);
+                }}
+                onDoubleClick={onResetSplit}
+              />
+
+              {/* RIGHT side */}
+              <td
+                className={`diff-action-cell ${row.right.kind === 'added' ? 'diff-gutter-added' : row.right.kind === 'empty' ? 'diff-cell-empty' : ''}`}
+                data-line-key={row.right.line ? `RIGHT:${row.right.line}` : undefined}
+              >
+                {row.right.line !== null && (
+                  <button
+                    type="button"
+                    className={`diff-add-comment-btn ${row.right.reviewable ? '' : 'non-reviewable'} ${hasInlineContent('RIGHT', row.right.line) ? 'has-comments' : ''}`}
+                    title={
+                      row.right.reviewable
+                        ? `Comment on new line ${row.right.line} (Shift-click to select range)`
+                        : `Reference new line ${row.right.line} in general comment`
+                    }
+                    aria-label={`Comment on right line ${row.right.line}`}
+                    onClick={(e) =>
                       onClickComment(
                         'RIGHT',
-                        row.right.line,
+                        row.right.line!,
                         row.right.reviewable,
                         row.right.text,
                         e.shiftKey,
-                      );
+                      )
                     }
-                  }}
-                >
-                  {row.right.line ?? ''}
-                </td>
-                <td
-                  className={`diff-marker ${row.right.kind === 'added' ? 'diff-marker-added' : row.right.kind === 'empty' ? 'diff-cell-empty' : ''}`}
-                >
-                  {row.right.kind === 'added' ? '+' : ''}
-                </td>
-                <td
-                  className={`diff-code diff-code-right ${row.right.kind === 'added' ? 'diff-cell-added' : row.right.kind === 'empty' ? 'diff-cell-empty' : ''}`}
-                  data-code-side={row.right.line !== null ? 'RIGHT' : undefined}
-                  data-code-line={row.right.line ?? undefined}
-                  onMouseDown={() => onSelectSide('RIGHT')}
-                >
-                  <CodeLineContent
-                    text={row.right.text}
-                    segments={row.right.segments}
-                    wordClass="diff-word-add"
-                    languageHint={languageHint}
-                  />
-                </td>
-              </tr>
-
-              {slot && (
-                <tr className="diff-inline-slot">
-                  <td colSpan={9}>{slot}</td>
-                </tr>
-              )}
-            </Fragment>
+                  >
+                    {row.right.reviewable ? '+' : <MessageSquarePlus size={11} />}
+                  </button>
+                )}
+              </td>
+              <td
+                className={`diff-ln ${row.right.kind === 'added' ? 'diff-gutter-added' : row.right.kind === 'empty' ? 'diff-cell-empty' : ''}`}
+                onClick={(e) => {
+                  if (row.right.line !== null) {
+                    onClickComment(
+                      'RIGHT',
+                      row.right.line,
+                      row.right.reviewable,
+                      row.right.text,
+                      e.shiftKey,
+                    );
+                  }
+                }}
+              >
+                {row.right.line ?? ''}
+              </td>
+              <td
+                className={`diff-marker ${row.right.kind === 'added' ? 'diff-marker-added' : row.right.kind === 'empty' ? 'diff-cell-empty' : ''}`}
+              >
+                {row.right.kind === 'added' ? '+' : ''}
+              </td>
+              <td
+                className={`diff-code diff-code-right ${row.right.kind === 'added' ? 'diff-cell-added' : row.right.kind === 'empty' ? 'diff-cell-empty' : ''}`}
+                data-code-side={row.right.line !== null ? 'RIGHT' : undefined}
+                data-code-line={row.right.line ?? undefined}
+                onMouseDown={() => onSelectSide('RIGHT')}
+              >
+                <CodeLineContent
+                  text={row.right.text}
+                  segments={row.right.segments}
+                  wordClass="diff-word-add"
+                  languageHint={languageHint}
+                />
+              </td>
+            </tr>
           );
         })}
         {endPadding > 0 && (
@@ -2007,9 +2207,9 @@ function SplitDiffTable({
       </tbody>
     </table>
   );
-}
+});
 
-function UnifiedDiffTable({
+const UnifiedDiffTable = memo(function UnifiedDiffTable({
   scrollRef,
   navigationRef,
   virtualize,
@@ -2036,7 +2236,7 @@ function UnifiedDiffTable({
   paddingRows: number;
   lastLines: { left: number; right: number };
   fileStatus: PullRequestFileSummary['status'];
-  blocks: ReturnType<typeof buildDisplayBlocks<UnifiedDiffRow>>;
+  blocks: TableBlock<UnifiedDiffRow>[];
   languageHint: string;
   isLineCited: (side: DiffSide, line: number | null) => boolean;
   isLineWaypointed: (side: DiffSide, line: number | null) => boolean;
@@ -2058,6 +2258,7 @@ function UnifiedDiffTable({
   const endPadding = virtualItems
     ? Math.max(0, virtualizer.getTotalSize() - (virtualItems.at(-1)?.end ?? 0))
     : 0;
+  const measureRef = virtualize ? virtualizer.measureElement : undefined;
 
   return (
     <table className="diff-table">
@@ -2076,7 +2277,7 @@ function UnifiedDiffTable({
           const block = blocks[blockIndex]!;
           if (block.type === 'collapsed') {
             return (
-              <tr key={block.id} className="diff-hunk-row">
+              <tr key={block.id} data-index={blockIndex} ref={measureRef} className="diff-hunk-row">
                 <td colSpan={5}>
                   <div className="diff-expander-bar">
                     <UnfoldVertical size={13} />
@@ -2101,6 +2302,16 @@ function UnifiedDiffTable({
             );
           }
 
+          if (block.type === 'slot') {
+            const slot = renderSlot(block.keys);
+            if (!slot) return null;
+            return (
+              <tr key={block.id} data-index={blockIndex} ref={measureRef} className="diff-inline-slot">
+                <td colSpan={5}>{slot}</td>
+              </tr>
+            );
+          }
+
           const row = block.row;
           const primarySide: DiffSide = row.kind === 'removed' ? 'LEFT' : 'RIGHT';
           const primaryLine = primarySide === 'LEFT' ? row.oldLine : row.newLine;
@@ -2114,15 +2325,6 @@ function UnifiedDiffTable({
           const selected =
             isLineSelected('LEFT', row.oldLine) || isLineSelected('RIGHT', row.newLine);
 
-          const slotKeys: Array<{ side: DiffSide; line: number }> = [];
-          if (row.oldLine !== null && row.kind === 'removed') {
-            slotKeys.push({ side: 'LEFT', line: row.oldLine });
-          } else {
-            if (row.oldLine !== null) slotKeys.push({ side: 'LEFT', line: row.oldLine });
-            if (row.newLine !== null) slotKeys.push({ side: 'RIGHT', line: row.newLine });
-          }
-          const slot = renderSlot(slotKeys);
-
           const kindClass =
             row.kind === 'added'
               ? 'diff-row-added'
@@ -2131,82 +2333,77 @@ function UnifiedDiffTable({
                 : '';
 
           return (
-            <Fragment key={`uni-${row.index}`}>
-              <tr
-                className={`${kindClass} ${cited ? 'diff-row-cited' : ''} ${waypointed ? 'diff-row-waypoint' : ''} ${selected ? 'diff-row-selected' : ''}`}
-                data-row-index={row.index}
+            <tr
+              key={`uni-${row.index}`}
+              data-index={blockIndex}
+              ref={measureRef}
+              className={`${kindClass} ${cited ? 'diff-row-cited' : ''} ${waypointed ? 'diff-row-waypoint' : ''} ${selected ? 'diff-row-selected' : ''}`}
+              data-row-index={row.index}
+            >
+              <td
+                className="diff-action-cell"
+                data-line-key={primaryLine ? `${primarySide}:${primaryLine}` : undefined}
               >
-                <td
-                  className="diff-action-cell"
-                  data-line-key={primaryLine ? `${primarySide}:${primaryLine}` : undefined}
-                >
-                  {primaryLine !== null && (
-                    <button
-                      type="button"
-                      className={`diff-add-comment-btn ${primaryReviewable ? '' : 'non-reviewable'} ${hasInlineContent(primarySide, primaryLine) ? 'has-comments' : ''}`}
-                      title={
-                        primaryReviewable
-                          ? `Comment on ${primarySide} line ${primaryLine} (Shift-click for range)`
-                          : `Reference line ${primaryLine} in general comment`
-                      }
-                      aria-label={`Comment on ${primarySide.toLowerCase()} line ${primaryLine}`}
-                      onClick={(e) =>
-                        onClickComment(
-                          primarySide,
-                          primaryLine,
-                          primaryReviewable,
-                          row.text,
-                          e.shiftKey,
-                        )
-                      }
-                    >
-                      {primaryReviewable ? '+' : <MessageSquarePlus size={11} />}
-                    </button>
-                  )}
-                </td>
-                <td
-                  className="diff-ln"
-                  onClick={(e) => {
-                    if (row.oldLine !== null) {
-                      onClickComment('LEFT', row.oldLine, row.leftReviewable, row.text, e.shiftKey);
+                {primaryLine !== null && (
+                  <button
+                    type="button"
+                    className={`diff-add-comment-btn ${primaryReviewable ? '' : 'non-reviewable'} ${hasInlineContent(primarySide, primaryLine) ? 'has-comments' : ''}`}
+                    title={
+                      primaryReviewable
+                        ? `Comment on ${primarySide} line ${primaryLine} (Shift-click for range)`
+                        : `Reference line ${primaryLine} in general comment`
                     }
-                  }}
-                >
-                  {row.oldLine ?? ''}
-                </td>
-                <td
-                  className="diff-ln"
-                  onClick={(e) => {
-                    if (row.newLine !== null) {
-                      onClickComment('RIGHT', row.newLine, row.rightReviewable, row.text, e.shiftKey);
+                    aria-label={`Comment on ${primarySide.toLowerCase()} line ${primaryLine}`}
+                    onClick={(e) =>
+                      onClickComment(
+                        primarySide,
+                        primaryLine,
+                        primaryReviewable,
+                        row.text,
+                        e.shiftKey,
+                      )
                     }
-                  }}
-                >
-                  {row.newLine ?? ''}
-                </td>
-                <td className="diff-marker">
-                  {row.kind === 'added' ? '+' : row.kind === 'removed' ? '-' : ''}
-                </td>
-                <td
-                  className="diff-code"
-                  data-code-side={primaryLine !== null ? primarySide : undefined}
-                  data-code-line={primaryLine ?? undefined}
-                >
-                  <CodeLineContent
-                    text={row.text}
-                    segments={row.segments}
-                    wordClass={row.kind === 'removed' ? 'diff-word-del' : 'diff-word-add'}
-                    languageHint={languageHint}
-                  />
-                </td>
-              </tr>
-
-              {slot && (
-                <tr className="diff-inline-slot">
-                  <td colSpan={5}>{slot}</td>
-                </tr>
-              )}
-            </Fragment>
+                  >
+                    {primaryReviewable ? '+' : <MessageSquarePlus size={11} />}
+                  </button>
+                )}
+              </td>
+              <td
+                className="diff-ln"
+                onClick={(e) => {
+                  if (row.oldLine !== null) {
+                    onClickComment('LEFT', row.oldLine, row.leftReviewable, row.text, e.shiftKey);
+                  }
+                }}
+              >
+                {row.oldLine ?? ''}
+              </td>
+              <td
+                className="diff-ln"
+                onClick={(e) => {
+                  if (row.newLine !== null) {
+                    onClickComment('RIGHT', row.newLine, row.rightReviewable, row.text, e.shiftKey);
+                  }
+                }}
+              >
+                {row.newLine ?? ''}
+              </td>
+              <td className="diff-marker">
+                {row.kind === 'added' ? '+' : row.kind === 'removed' ? '-' : ''}
+              </td>
+              <td
+                className="diff-code"
+                data-code-side={primaryLine !== null ? primarySide : undefined}
+                data-code-line={primaryLine ?? undefined}
+              >
+                <CodeLineContent
+                  text={row.text}
+                  segments={row.segments}
+                  wordClass={row.kind === 'removed' ? 'diff-word-del' : 'diff-word-add'}
+                  languageHint={languageHint}
+                />
+              </td>
+            </tr>
           );
         })}
         {endPadding > 0 && (
@@ -2229,7 +2426,7 @@ function UnifiedDiffTable({
       </tbody>
     </table>
   );
-}
+});
 
 const CodeLineContent = memo(function CodeLineContent({
   text,

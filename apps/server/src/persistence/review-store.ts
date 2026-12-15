@@ -1,6 +1,11 @@
 import crypto from 'node:crypto';
 import type Database from 'better-sqlite3';
 import {
+  type AgentFindingSeverity,
+  type AgentFindingStatus,
+  type AgentReviewFinding,
+  type AgentReviewRun,
+  type AgentReviewRunStatus,
   type AiModelUsageBreakdown,
   type AiOperationKind,
   type AiProviderKind,
@@ -14,7 +19,9 @@ import {
   type CodeCitation,
   type CreateChatThreadInput,
   type CreateDraftInput,
+  type CreateReviewAgentInput,
   type CreateStackInput,
+  type DiffSide,
   type DraftComment,
   type FileContentPayload,
   type GuidedFinding,
@@ -28,6 +35,8 @@ import {
   type PrContextPackSummary,
   type PrStack,
   type PublishAttempt,
+  type ReviewAgent,
+  type ReviewAgentIcon,
   type ReviewEvent,
   type PublishAttemptStatus,
   type PullRequestSnapshot,
@@ -38,6 +47,7 @@ import {
   type UpdateChatThreadInput,
   type UpdateDraftInput,
   type UpdatePreferencesInput,
+  type UpdateReviewAgentInput,
   type UpdateStackInput,
   type UpsertManualSpecInput,
   type UserPreferences,
@@ -321,6 +331,58 @@ export interface ReviewStore {
     existingId?: string,
   ): LinkedSpecRecord;
   deleteLinkedSpec(specId: string): boolean;
+
+  ensureDefaultReviewAgents(): void;
+  listReviewAgents(): ReviewAgent[];
+  getReviewAgent(id: string): ReviewAgent | null;
+  createReviewAgent(input: CreateReviewAgentInput): ReviewAgent;
+  updateReviewAgent(id: string, patch: UpdateReviewAgentInput): ReviewAgent | null;
+  deleteReviewAgent(id: string): boolean;
+
+  createAgentReviewRun(input: {
+    owner: string;
+    repo: string;
+    prNumber: number;
+    snapshotId: string;
+    headSha: string;
+    agent: ReviewAgent;
+    codeAccessMode: 'pr-checkout' | 'diff-only';
+    provider: AiProviderKind;
+    model: string;
+  }): AgentReviewRun;
+  updateAgentReviewRun(
+    runId: string,
+    patch: {
+      status?: AgentReviewRunStatus;
+      codeView?: AgentReviewRun['codeView'];
+      provider?: AiProviderKind;
+      model?: string;
+      summary?: string | null;
+      error?: string | null;
+      aiCredits?: number;
+      costUsd?: number;
+      durationMs?: number;
+      completedAt?: string | null;
+    },
+  ): AgentReviewRun | null;
+  replaceAgentReviewFindings(
+    runId: string,
+    findings: Array<Omit<AgentReviewFinding, 'id' | 'runId' | 'draftActive'>>,
+  ): AgentReviewFinding[];
+  getAgentReviewRun(runId: string): AgentReviewRun | null;
+  listAgentReviewRuns(owner: string, repo: string, prNumber: number): AgentReviewRun[];
+  deleteAgentReviewRun(runId: string): boolean;
+  getAgentReviewFinding(
+    findingId: string,
+  ): { finding: AgentReviewFinding; run: AgentReviewRun } | null;
+  updateAgentReviewFinding(
+    findingId: string,
+    patch: {
+      commentBody?: string;
+      draftId?: string | null;
+      status?: AgentFindingStatus;
+    },
+  ): AgentReviewFinding | null;
 }
 
 export class SqliteReviewStore implements ReviewStore {
@@ -660,6 +722,10 @@ export class SqliteReviewStore implements ReviewStore {
   putCachedFileContent(payload: FileContentPayload): void {
     const cacheKey = `${payload.snapshotId}::${payload.path}`;
     const serialized = JSON.stringify(payload);
+    // Avoid bloating SQLite with single multi-tens-of-MB generated files; still returned directly to client.
+    if (serialized.length > 20_000_000) {
+      return;
+    }
     const now = new Date().toISOString();
 
     const tx = this.db.transaction(() => {
@@ -1755,6 +1821,371 @@ export class SqliteReviewStore implements ReviewStore {
       updatedAt: row.updated_at,
     };
   }
+
+  ensureDefaultReviewAgents(): void {
+    const countRow = this.db
+      .prepare('SELECT COUNT(*) as count FROM review_agents')
+      .get() as { count: number };
+    if (countRow.count > 0) return;
+
+    const now = new Date().toISOString();
+    const insert = this.db.prepare(
+      `INSERT OR IGNORE INTO review_agents
+       (id, name, role, description, system_instructions, recommended_triggers_json, recommended_model, default_enabled, icon, is_built_in, created_at, updated_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?)`,
+    );
+    const tx = this.db.transaction(() => {
+      for (const agent of DEFAULT_REVIEW_AGENTS) {
+        insert.run(
+          agent.id,
+          agent.name,
+          agent.role,
+          agent.description,
+          agent.systemInstructions,
+          JSON.stringify(agent.recommendedTriggers),
+          agent.recommendedModel,
+          agent.defaultEnabled ? 1 : 0,
+          agent.icon,
+          now,
+          now,
+        );
+      }
+    });
+    tx();
+  }
+
+  listReviewAgents(): ReviewAgent[] {
+    this.ensureDefaultReviewAgents();
+    const rows = this.db
+      .prepare(
+        `SELECT * FROM review_agents
+         ORDER BY is_built_in ASC, created_at DESC, name ASC`,
+      )
+      .all() as ReviewAgentRow[];
+    return rows.map(mapReviewAgentRow);
+  }
+
+  getReviewAgent(id: string): ReviewAgent | null {
+    this.ensureDefaultReviewAgents();
+    const row = this.db
+      .prepare('SELECT * FROM review_agents WHERE id = ?')
+      .get(id) as ReviewAgentRow | undefined;
+    return row ? mapReviewAgentRow(row) : null;
+  }
+
+  createReviewAgent(input: CreateReviewAgentInput): ReviewAgent {
+    this.ensureDefaultReviewAgents();
+    const id = `agent-${crypto.randomUUID()}`;
+    const now = new Date().toISOString();
+    this.db
+      .prepare(
+        `INSERT INTO review_agents
+         (id, name, role, description, system_instructions, recommended_triggers_json, recommended_model, default_enabled, icon, is_built_in, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?)`,
+      )
+      .run(
+        id,
+        input.name.trim(),
+        input.role.trim() || 'Specialist',
+        input.description.trim(),
+        input.systemInstructions.trim(),
+        JSON.stringify(input.recommendedTriggers ?? []),
+        input.recommendedModel ?? null,
+        input.defaultEnabled ? 1 : 0,
+        input.icon ?? 'custom',
+        now,
+        now,
+      );
+    return this.getReviewAgent(id)!;
+  }
+
+  updateReviewAgent(id: string, patch: UpdateReviewAgentInput): ReviewAgent | null {
+    const existing = this.getReviewAgent(id);
+    if (!existing) return null;
+    const now = new Date().toISOString();
+    this.db
+      .prepare(
+        `UPDATE review_agents SET
+           name = ?,
+           role = ?,
+           description = ?,
+           system_instructions = ?,
+           recommended_triggers_json = ?,
+           recommended_model = ?,
+           default_enabled = ?,
+           icon = ?,
+           updated_at = ?
+         WHERE id = ?`,
+      )
+      .run(
+        patch.name !== undefined ? patch.name.trim() : existing.name,
+        patch.role !== undefined ? patch.role.trim() : existing.role,
+        patch.description !== undefined ? patch.description.trim() : existing.description,
+        patch.systemInstructions !== undefined
+          ? patch.systemInstructions.trim()
+          : existing.systemInstructions,
+        JSON.stringify(patch.recommendedTriggers ?? existing.recommendedTriggers),
+        patch.recommendedModel !== undefined ? patch.recommendedModel : existing.recommendedModel,
+        (patch.defaultEnabled ?? existing.defaultEnabled) ? 1 : 0,
+        patch.icon ?? existing.icon,
+        now,
+        id,
+      );
+    return this.getReviewAgent(id);
+  }
+
+  deleteReviewAgent(id: string): boolean {
+    const result = this.db.prepare('DELETE FROM review_agents WHERE id = ?').run(id);
+    return result.changes > 0;
+  }
+
+  createAgentReviewRun(input: {
+    owner: string;
+    repo: string;
+    prNumber: number;
+    snapshotId: string;
+    headSha: string;
+    agent: ReviewAgent;
+    codeAccessMode: 'pr-checkout' | 'diff-only';
+    provider: AiProviderKind;
+    model: string;
+  }): AgentReviewRun {
+    const id = `run-${crypto.randomUUID()}`;
+    const now = new Date().toISOString();
+    this.db
+      .prepare(
+        `INSERT INTO agent_review_runs
+         (id, owner, repo, pr_number, snapshot_id, head_sha, agent_id, agent_name, agent_role, agent_icon, status, code_access_mode, code_view, provider, model, summary, error, ai_credits, cost_usd, duration_ms, created_at, updated_at, completed_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'running', ?, NULL, ?, ?, NULL, NULL, 0, 0, 0, ?, ?, NULL)`,
+      )
+      .run(
+        id,
+        input.owner,
+        input.repo,
+        input.prNumber,
+        input.snapshotId,
+        input.headSha,
+        input.agent.id,
+        input.agent.name,
+        input.agent.role,
+        input.agent.icon,
+        input.codeAccessMode,
+        input.provider,
+        input.model,
+        now,
+        now,
+      );
+    return this.getAgentReviewRun(id)!;
+  }
+
+  updateAgentReviewRun(
+    runId: string,
+    patch: {
+      status?: AgentReviewRunStatus;
+      codeView?: AgentReviewRun['codeView'];
+      provider?: AiProviderKind;
+      model?: string;
+      summary?: string | null;
+      error?: string | null;
+      aiCredits?: number;
+      costUsd?: number;
+      durationMs?: number;
+      completedAt?: string | null;
+    },
+  ): AgentReviewRun | null {
+    const existing = this.db
+      .prepare('SELECT * FROM agent_review_runs WHERE id = ?')
+      .get(runId) as AgentReviewRunRow | undefined;
+    if (!existing) return null;
+    const now = new Date().toISOString();
+    this.db
+      .prepare(
+        `UPDATE agent_review_runs SET
+           status = ?,
+           code_view = ?,
+           provider = ?,
+           model = ?,
+           summary = ?,
+           error = ?,
+           ai_credits = ?,
+           cost_usd = ?,
+           duration_ms = ?,
+           updated_at = ?,
+           completed_at = ?
+         WHERE id = ?`,
+      )
+      .run(
+        patch.status ?? existing.status,
+        patch.codeView !== undefined ? patch.codeView : existing.code_view,
+        patch.provider ?? existing.provider,
+        patch.model ?? existing.model,
+        patch.summary !== undefined ? patch.summary : existing.summary,
+        patch.error !== undefined ? patch.error : existing.error,
+        patch.aiCredits ?? existing.ai_credits,
+        patch.costUsd ?? existing.cost_usd,
+        patch.durationMs ?? existing.duration_ms,
+        now,
+        patch.completedAt !== undefined ? patch.completedAt : existing.completed_at,
+        runId,
+      );
+    return this.getAgentReviewRun(runId);
+  }
+
+  replaceAgentReviewFindings(
+    runId: string,
+    findings: Array<Omit<AgentReviewFinding, 'id' | 'runId' | 'draftActive'>>,
+  ): AgentReviewFinding[] {
+    const insert = this.db.prepare(
+      `INSERT INTO agent_review_findings
+       (id, run_id, sort_order, severity, title, explanation, comment_body, path, side, start_line, end_line, outside_pr, anchor_note, draft_id, status)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    );
+    const tx = this.db.transaction(() => {
+      this.db.prepare('DELETE FROM agent_review_findings WHERE run_id = ?').run(runId);
+      findings.forEach((finding, index) => {
+        insert.run(
+          `finding-${crypto.randomUUID()}`,
+          runId,
+          index,
+          finding.severity,
+          finding.title,
+          finding.explanation,
+          finding.commentBody,
+          finding.path,
+          finding.side,
+          finding.startLine,
+          finding.endLine,
+          finding.outsidePr ? 1 : 0,
+          finding.anchorNote,
+          finding.draftId,
+          finding.status,
+        );
+      });
+    });
+    tx();
+    return this.getAgentReviewRun(runId)?.findings ?? [];
+  }
+
+  getAgentReviewRun(runId: string): AgentReviewRun | null {
+    const row = this.db
+      .prepare('SELECT * FROM agent_review_runs WHERE id = ?')
+      .get(runId) as AgentReviewRunRow | undefined;
+    if (!row) return null;
+    const activeDraftIds = new Set(
+      this.listDrafts(row.owner, row.repo, row.pr_number).map((d) => d.id),
+    );
+    return this.hydrateAgentReviewRun(row, activeDraftIds);
+  }
+
+  listAgentReviewRuns(owner: string, repo: string, prNumber: number): AgentReviewRun[] {
+    const rows = this.db
+      .prepare(
+        `SELECT * FROM agent_review_runs
+         WHERE owner = ? AND repo = ? AND pr_number = ?
+         ORDER BY created_at DESC`,
+      )
+      .all(owner, repo, prNumber) as AgentReviewRunRow[];
+    const activeDraftIds = new Set(this.listDrafts(owner, repo, prNumber).map((d) => d.id));
+    return rows.map((row) => this.hydrateAgentReviewRun(row, activeDraftIds));
+  }
+
+  deleteAgentReviewRun(runId: string): boolean {
+    const result = this.db.prepare('DELETE FROM agent_review_runs WHERE id = ?').run(runId);
+    return result.changes > 0;
+  }
+
+  getAgentReviewFinding(
+    findingId: string,
+  ): { finding: AgentReviewFinding; run: AgentReviewRun } | null {
+    const row = this.db
+      .prepare('SELECT * FROM agent_review_findings WHERE id = ?')
+      .get(findingId) as AgentReviewFindingRow | undefined;
+    if (!row) return null;
+    const run = this.getAgentReviewRun(row.run_id);
+    if (!run) return null;
+    const finding = run.findings.find((f) => f.id === findingId);
+    return finding ? { finding, run } : null;
+  }
+
+  updateAgentReviewFinding(
+    findingId: string,
+    patch: {
+      commentBody?: string;
+      draftId?: string | null;
+      status?: AgentFindingStatus;
+    },
+  ): AgentReviewFinding | null {
+    const existing = this.db
+      .prepare('SELECT * FROM agent_review_findings WHERE id = ?')
+      .get(findingId) as AgentReviewFindingRow | undefined;
+    if (!existing) return null;
+    this.db
+      .prepare(
+        `UPDATE agent_review_findings SET
+           comment_body = ?,
+           draft_id = ?,
+           status = ?
+         WHERE id = ?`,
+      )
+      .run(
+        patch.commentBody ?? existing.comment_body,
+        patch.draftId !== undefined ? patch.draftId : existing.draft_id,
+        patch.status ?? existing.status,
+        findingId,
+      );
+    return this.getAgentReviewFinding(findingId)?.finding ?? null;
+  }
+
+  private hydrateAgentReviewRun(
+    row: AgentReviewRunRow,
+    activeDraftIds: Set<string>,
+  ): AgentReviewRun {
+    const findingRows = this.db
+      .prepare('SELECT * FROM agent_review_findings WHERE run_id = ? ORDER BY sort_order ASC')
+      .all(row.id) as AgentReviewFindingRow[];
+    return {
+      id: row.id,
+      owner: row.owner,
+      repo: row.repo,
+      prNumber: row.pr_number,
+      snapshotId: row.snapshot_id,
+      headSha: row.head_sha,
+      agentId: row.agent_id,
+      agentName: row.agent_name,
+      agentRole: row.agent_role,
+      agentIcon: (row.agent_icon as ReviewAgentIcon) || 'custom',
+      status: row.status as AgentReviewRunStatus,
+      codeAccessMode: row.code_access_mode === 'diff-only' ? 'diff-only' : 'pr-checkout',
+      codeView: (row.code_view as AgentReviewRun['codeView']) ?? null,
+      provider: row.provider as AiProviderKind,
+      model: row.model,
+      summary: row.summary,
+      findings: findingRows.map((f) => ({
+        id: f.id,
+        runId: f.run_id,
+        severity: f.severity as AgentFindingSeverity,
+        title: f.title,
+        explanation: f.explanation,
+        commentBody: f.comment_body,
+        path: f.path,
+        side: f.side as DiffSide | null,
+        startLine: f.start_line,
+        endLine: f.end_line,
+        outsidePr: f.outside_pr === 1,
+        anchorNote: f.anchor_note,
+        draftId: f.draft_id,
+        draftActive: Boolean(f.draft_id && activeDraftIds.has(f.draft_id)),
+        status: (f.status as AgentFindingStatus) || 'active',
+      })),
+      error: row.error,
+      aiCredits: row.ai_credits,
+      costUsd: row.cost_usd,
+      durationMs: row.duration_ms,
+      createdAt: row.created_at,
+      updatedAt: row.updated_at,
+      completedAt: row.completed_at,
+    };
+  }
 }
 
 interface DraftRow {
@@ -2190,3 +2621,144 @@ function mapLinkedSpecRow(row: LinkedSpecRow): LinkedSpecRecord {
     updatedAt: row.updated_at,
   };
 }
+
+interface ReviewAgentRow {
+  id: string;
+  name: string;
+  role: string;
+  description: string;
+  system_instructions: string;
+  recommended_triggers_json: string;
+  recommended_model: string | null;
+  default_enabled: number;
+  icon: string;
+  is_built_in: number;
+  created_at: string;
+  updated_at: string;
+}
+
+function mapReviewAgentRow(row: ReviewAgentRow): ReviewAgent {
+  return {
+    id: row.id,
+    name: row.name,
+    role: row.role,
+    description: row.description,
+    systemInstructions: row.system_instructions,
+    recommendedTriggers: JSON.parse(row.recommended_triggers_json || '[]') as string[],
+    recommendedModel: row.recommended_model,
+    defaultEnabled: row.default_enabled === 1,
+    icon: (row.icon as ReviewAgentIcon) || 'custom',
+    isBuiltIn: row.is_built_in === 1,
+    createdAt: row.created_at,
+    updatedAt: row.updated_at,
+  };
+}
+
+interface AgentReviewRunRow {
+  id: string;
+  owner: string;
+  repo: string;
+  pr_number: number;
+  snapshot_id: string;
+  head_sha: string;
+  agent_id: string;
+  agent_name: string;
+  agent_role: string;
+  agent_icon: string;
+  status: string;
+  code_access_mode: string;
+  code_view: string | null;
+  provider: string;
+  model: string;
+  summary: string | null;
+  error: string | null;
+  ai_credits: number;
+  cost_usd: number;
+  duration_ms: number;
+  created_at: string;
+  updated_at: string;
+  completed_at: string | null;
+}
+
+interface AgentReviewFindingRow {
+  id: string;
+  run_id: string;
+  sort_order: number;
+  severity: string;
+  title: string;
+  explanation: string;
+  comment_body: string;
+  path: string | null;
+  side: string | null;
+  start_line: number | null;
+  end_line: number | null;
+  outside_pr: number;
+  anchor_note: string | null;
+  draft_id: string | null;
+  status: string;
+}
+
+const DEFAULT_REVIEW_AGENTS: Array<{
+  id: string;
+  name: string;
+  role: string;
+  description: string;
+  systemInstructions: string;
+  recommendedTriggers: string[];
+  recommendedModel: string | null;
+  defaultEnabled: boolean;
+  icon: ReviewAgentIcon;
+}> = [
+  {
+    id: 'security-auditor',
+    name: 'Security & Auth Auditor',
+    role: 'Security',
+    description:
+      'Checks auth boundaries, tenant isolation, injection vectors, secret handling, and permission bypasses.',
+    recommendedTriggers: ['Auth / security paths', 'API controllers', 'SQL / migrations'],
+    recommendedModel: null,
+    defaultEnabled: true,
+    icon: 'security',
+    systemInstructions:
+      'Focus strictly on concrete exploitable vulnerabilities, missing authorization or tenant-scope checks, injection vectors, unsafe input handling, and leaked secrets. Ignore stylistic nits or theoretical issues without realistic impact.',
+  },
+  {
+    id: 'perf-nplus1',
+    name: 'Performance & Query Reviewer',
+    role: 'Performance',
+    description:
+      'Detects N+1 DB queries, missing indexes, heavy allocations inside loops, uncached hot paths, and async deadlocks.',
+    recommendedTriggers: ['Data layer', 'Background workers', 'High LOC diffs'],
+    recommendedModel: null,
+    defaultEnabled: true,
+    icon: 'perf',
+    systemInstructions:
+      'Identify concrete latency, concurrency, N+1 query, transaction-lock, memory-scaling, or hot-path performance risks with exact line citations. Ignore micro-optimizations on cold paths.',
+  },
+  {
+    id: 'contract-compat',
+    name: 'API & Breaking-Change Guard',
+    role: 'Contracts',
+    description:
+      'Reviews public DTOs, serialization changes, migrations, and backward compatibility with existing callers/clients.',
+    recommendedTriggers: ['Shared contracts / DTOs', 'Schema changes', 'REST / GraphQL APIs'],
+    recommendedModel: null,
+    defaultEnabled: true,
+    icon: 'api',
+    systemInstructions:
+      'Verify wire-format compatibility, nullable/default transitions, database migration safety, and downstream caller impact across versions. Flag breaking changes that lack safe fallbacks or migrations.',
+  },
+  {
+    id: 'test-edge-cases',
+    name: 'Test & Edge-Case Auditor',
+    role: 'Quality',
+    description:
+      'Identifies untested failure modes, boundary conditions, null/empty edge cases, and regression gaps.',
+    recommendedTriggers: ['PRs with low test ratio', 'Complex branching logic'],
+    recommendedModel: null,
+    defaultEnabled: false,
+    icon: 'tests',
+    systemInstructions:
+      'Flag only high-value missing test cases or unhandled edge cases for real failure paths (null/empty inputs, error rollback, concurrency, boundary values). Ignore trivial coverage padding.',
+  },
+];

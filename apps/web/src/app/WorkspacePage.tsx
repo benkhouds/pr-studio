@@ -14,6 +14,7 @@ import {
   PanelRight,
   RefreshCw,
   RotateCcw,
+  Users,
 } from 'lucide-react';
 import type {
   ChatCodeAttachment,
@@ -44,6 +45,7 @@ import {
 import { ThreadsAndDraftsPanel } from '../features/comments/ThreadsAndDraftsPanel';
 import { PublishReviewModal } from '../features/comments/PublishReviewModal';
 import { PrChatPanel } from '../features/chat/PrChatPanel';
+import { PrAgentsPanel } from '../features/agents/PrAgentsPanel';
 import { usePrChatSend } from '../features/chat/usePrChatSend';
 import { PartialReviewCommentsError } from '../features/chat/ChatReviewComments';
 import { PrOverviewView } from '../features/pull-requests/PrOverviewView';
@@ -90,7 +92,14 @@ function resolveInitialTab(
   param: string | null,
   defaultTab: PrWorkspaceTab | undefined,
 ): PrWorkspaceTab {
-  if (param === 'overview' || param === 'story' || param === 'review' || param === 'chat' || param === 'stack') {
+  if (
+    param === 'overview' ||
+    param === 'story' ||
+    param === 'review' ||
+    param === 'agents' ||
+    param === 'chat' ||
+    param === 'stack'
+  ) {
     return param;
   }
   if (param === 'guided') return 'story';
@@ -143,7 +152,7 @@ function WorkspacePageInner({
     line: number;
     seq: number;
   } | null>(null);
-  const [returnTarget, setReturnTarget] = useState<'stack' | 'pr-chat' | 'story' | null>(
+  const [returnTarget, setReturnTarget] = useState<'stack' | 'pr-chat' | 'story' | 'agents' | null>(
     searchParams.get('fromStackRecap') === '1' ? 'stack' : null,
   );
   const [pendingChatAttachment, setPendingChatAttachment] = useState<ChatCodeAttachment | null>(
@@ -706,6 +715,16 @@ function WorkspacePageInner({
     queryFn: () => api.listChatMessages(resolvedChatThreadId!),
   });
 
+  const agentRunsBadgeQuery = useQuery({
+    queryKey: ['pr-agent-runs', owner, repo, prNumber],
+    enabled: Boolean(snapshot),
+    queryFn: () => api.listAgentReviewRuns(owner, repo, prNumber),
+    refetchInterval: (query) => {
+      const data = query.state.data;
+      return data?.some((r) => r.status === 'running') ? 2500 : false;
+    },
+  });
+
   const discoveredStackQuery = useQuery({
     queryKey: ['discovered-stack', owner, repo, prNumber],
     enabled: Boolean(snapshot && (activeTab === 'stack' || activeTab === 'overview')),
@@ -871,7 +890,10 @@ function WorkspacePageInner({
     setFocusLineReq({ side, line, seq: Date.now() });
   };
 
-  const handleFollowCitation = (citation: CodeCitation, source: 'pr-chat' | 'stack' = 'pr-chat') => {
+  const handleFollowCitation = (
+    citation: CodeCitation,
+    source: 'pr-chat' | 'stack' | 'agents' = 'pr-chat',
+  ) => {
     if (citation.prNumber !== prNumber) {
       onOpenPrTab(owner, repo, citation.prNumber, {
         stackId: activeStackId ?? undefined,
@@ -884,11 +906,18 @@ function WorkspacePageInner({
       return;
     }
 
+    const returnLabel =
+      source === 'pr-chat'
+        ? 'Back to Chat'
+        : source === 'agents'
+          ? 'Back to Agents'
+          : 'Back to Stack';
+
     if (citation.outsidePr) {
       setWorkspaceCitation(citation);
       setActiveCitation({
         citation,
-        returnLabel: source === 'pr-chat' ? 'Back to Chat' : 'Back to Stack',
+        returnLabel,
       });
       setReturnTarget(source);
       setSelectedPath(citation.path);
@@ -899,7 +928,7 @@ function WorkspacePageInner({
 
     setActiveCitation({
       citation,
-      returnLabel: source === 'pr-chat' ? 'Back to Chat' : 'Back to Stack',
+      returnLabel,
     });
     setReturnTarget(source);
     setSelectedPath(citation.path);
@@ -911,6 +940,10 @@ function WorkspacePageInner({
     setActiveCitation(null);
     if (returnTarget === 'pr-chat') {
       switchTab('chat');
+      return;
+    }
+    if (returnTarget === 'agents') {
+      switchTab('agents');
       return;
     }
     if (returnTarget === 'story') {
@@ -1153,6 +1186,39 @@ function WorkspacePageInner({
             title="Classic Review & Diffs (g)"
           >
             <FileCode2 size={13} /> Review ({snapshot.files.length})
+          </button>
+
+          <button
+            type="button"
+            className={`view-tab ${activeTab === 'agents' ? 'active' : ''}`}
+            onClick={() => switchTab('agents')}
+            title="Launch specialist review agents in parallel"
+          >
+            <Users size={13} /> Agents
+            {(() => {
+              const runs = agentRunsBadgeQuery.data ?? [];
+              const running = runs.filter((r) => r.status === 'running').length;
+              if (running > 0) {
+                return (
+                  <span className="pill pill-accent" style={{ fontSize: 10, padding: '0 5px', marginLeft: 2 }}>
+                    {running}…
+                  </span>
+                );
+              }
+              const latestByAgent = new Map<string, (typeof runs)[number]>();
+              for (const r of runs) {
+                if (!latestByAgent.has(r.agentId)) latestByAgent.set(r.agentId, r);
+              }
+              const activeCount = Array.from(latestByAgent.values()).reduce(
+                (sum, r) => sum + r.findings.filter((f) => f.status === 'active').length,
+                0,
+              );
+              return activeCount > 0 ? (
+                <span className="pill pill-warning" style={{ fontSize: 10, padding: '0 5px', marginLeft: 2 }}>
+                  {activeCount}
+                </span>
+              ) : null;
+            })()}
           </button>
 
           <button
@@ -1547,6 +1613,20 @@ function WorkspacePageInner({
                 });
                 notify('Removed spec.', 'info');
               }}
+            />
+          )}
+
+          {activeTab === 'agents' && (
+            <PrAgentsPanel
+              owner={owner}
+              repo={repo}
+              prNumber={snapshot.number}
+              snapshot={snapshot}
+              preferences={preferences}
+              draftCount={drafts.length}
+              onFollowCitation={(c) => handleFollowCitation(c, 'agents')}
+              onOpenPublish={() => setShowPublishModal(true)}
+              onOpenManageAgents={onOpenAgents}
             />
           )}
 

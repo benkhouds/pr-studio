@@ -75,6 +75,9 @@ export interface ComputedFileDiff {
   changeRowIndicesUnified: number[];
   changeRowIndicesSplit: number[];
   totalLines: number;
+  lastLeftLine: number;
+  lastRightLine: number;
+  patchOnly?: boolean;
 }
 
 export type DisplayBlock<T> =
@@ -126,11 +129,12 @@ export function computeFullFileDiff(
 
       const leftWordSegs: Array<WordSegment[] | undefined> = [];
       const rightWordSegs: Array<WordSegment[] | undefined> = [];
+      const computeWordDiffs = pairCount <= 250;
 
       for (let k = 0; k < pairCount; k += 1) {
         const lText = removedLines[k]!;
         const rText = addedLines[k]!;
-        if (lText.length + rText.length <= 1200) {
+        if (computeWordDiffs && lText.length + rText.length <= 1200) {
           const words = diffWordsWithSpace(lText, rText);
           const lSegs: WordSegment[] = [];
           const rSegs: WordSegment[] = [];
@@ -315,6 +319,203 @@ export function computeFullFileDiff(
     changeRowIndicesUnified,
     changeRowIndicesSplit,
     totalLines: Math.max(oldLine - 1, newLine - 1),
+    lastLeftLine: oldLine - 1,
+    lastRightLine: newLine - 1,
+  };
+}
+
+export function computePatchOnlyDiff(
+  patch: string,
+  reviewableLines: ReviewableLines,
+): ComputedFileDiff {
+  const leftReviewableSet = new Set(reviewableLines.left);
+  const rightReviewableSet = new Set(reviewableLines.right);
+  const unified: UnifiedDiffRow[] = [];
+  const split: SplitDiffRow[] = [];
+
+  const lines = patch.replace(/\r\n/g, '\n').split('\n');
+  let oldLine = 0;
+  let newLine = 0;
+  let maxOldLine = 0;
+  let maxNewLine = 0;
+  let i = 0;
+
+  while (i < lines.length) {
+    const raw = lines[i]!;
+    const hunkMatch = /^@@ -(\d+)(?:,\d+)? \+(\d+)(?:,\d+)? @@/.exec(raw);
+    if (hunkMatch) {
+      oldLine = Number(hunkMatch[1]);
+      newLine = Number(hunkMatch[2]);
+      i += 1;
+      continue;
+    }
+
+    if (oldLine === 0 && newLine === 0) {
+      i += 1;
+      continue;
+    }
+
+    if (raw.startsWith('\\')) {
+      i += 1;
+      continue;
+    }
+
+    if (raw.startsWith('-')) {
+      const removedBatch: Array<{ line: number; text: string }> = [];
+      while (i < lines.length && lines[i]!.startsWith('-') && !lines[i]!.startsWith('---')) {
+        const ln = oldLine++;
+        maxOldLine = Math.max(maxOldLine, ln);
+        removedBatch.push({ line: ln, text: lines[i]!.slice(1) });
+        i += 1;
+      }
+      const addedBatch: Array<{ line: number; text: string }> = [];
+      while (i < lines.length && lines[i]!.startsWith('+') && !lines[i]!.startsWith('+++')) {
+        const ln = newLine++;
+        maxNewLine = Math.max(maxNewLine, ln);
+        addedBatch.push({ line: ln, text: lines[i]!.slice(1) });
+        i += 1;
+      }
+
+      const pairCount = Math.min(removedBatch.length, addedBatch.length);
+      const computeWordDiffs = pairCount <= 250;
+      const leftWordSegs: Array<WordSegment[] | undefined> = [];
+      const rightWordSegs: Array<WordSegment[] | undefined> = [];
+      for (let k = 0; k < pairCount; k += 1) {
+        const lText = removedBatch[k]!.text;
+        const rText = addedBatch[k]!.text;
+        if (computeWordDiffs && lText.length + rText.length <= 1200) {
+          const words = diffWordsWithSpace(lText, rText);
+          const lSegs: WordSegment[] = [];
+          const rSegs: WordSegment[] = [];
+          for (const w of words) {
+            if (w.removed) lSegs.push({ text: w.value, changed: true });
+            else if (w.added) rSegs.push({ text: w.value, changed: true });
+            else {
+              lSegs.push({ text: w.value, changed: false });
+              rSegs.push({ text: w.value, changed: false });
+            }
+          }
+          leftWordSegs.push(lSegs);
+          rightWordSegs.push(rSegs);
+        } else {
+          leftWordSegs.push(undefined);
+          rightWordSegs.push(undefined);
+        }
+      }
+
+      for (let k = 0; k < removedBatch.length; k += 1) {
+        const item = removedBatch[k]!;
+        unified.push({
+          index: unified.length,
+          kind: 'removed',
+          oldLine: item.line,
+          newLine: null,
+          text: item.text,
+          segments: leftWordSegs[k],
+          leftReviewable: leftReviewableSet.has(item.line),
+          rightReviewable: false,
+        });
+      }
+      for (let k = 0; k < addedBatch.length; k += 1) {
+        const item = addedBatch[k]!;
+        unified.push({
+          index: unified.length,
+          kind: 'added',
+          oldLine: null,
+          newLine: item.line,
+          text: item.text,
+          segments: rightWordSegs[k],
+          leftReviewable: false,
+          rightReviewable: rightReviewableSet.has(item.line),
+        });
+      }
+      const maxLen = Math.max(removedBatch.length, addedBatch.length);
+      for (let k = 0; k < maxLen; k += 1) {
+        const left = removedBatch[k];
+        const right = addedBatch[k];
+        split.push({
+          index: split.length,
+          left: left
+            ? {
+                line: left.line,
+                kind: 'removed',
+                text: left.text,
+                segments: leftWordSegs[k],
+                reviewable: leftReviewableSet.has(left.line),
+              }
+            : { line: null, kind: 'empty', text: '', reviewable: false },
+          right: right
+            ? {
+                line: right.line,
+                kind: 'added',
+                text: right.text,
+                segments: rightWordSegs[k],
+                reviewable: rightReviewableSet.has(right.line),
+              }
+            : { line: null, kind: 'empty', text: '', reviewable: false },
+          isChanged: true,
+        });
+      }
+      continue;
+    }
+
+    if (raw.startsWith('+')) {
+      const ln = newLine++;
+      maxNewLine = Math.max(maxNewLine, ln);
+      const text = raw.slice(1);
+      unified.push({
+        index: unified.length,
+        kind: 'added',
+        oldLine: null,
+        newLine: ln,
+        text,
+        leftReviewable: false,
+        rightReviewable: rightReviewableSet.has(ln),
+      });
+      split.push({
+        index: split.length,
+        left: { line: null, kind: 'empty', text: '', reviewable: false },
+        right: { line: ln, kind: 'added', text, reviewable: rightReviewableSet.has(ln) },
+        isChanged: true,
+      });
+      i += 1;
+      continue;
+    }
+
+    if (raw.startsWith(' ')) {
+      const lNum = oldLine++;
+      const rNum = newLine++;
+      maxOldLine = Math.max(maxOldLine, lNum);
+      maxNewLine = Math.max(maxNewLine, rNum);
+      const text = raw.slice(1);
+      unified.push({
+        index: unified.length,
+        kind: 'context',
+        oldLine: lNum,
+        newLine: rNum,
+        text,
+        leftReviewable: leftReviewableSet.has(lNum),
+        rightReviewable: rightReviewableSet.has(rNum),
+      });
+      split.push({
+        index: split.length,
+        left: { line: lNum, kind: 'context', text, reviewable: leftReviewableSet.has(lNum) },
+        right: { line: rNum, kind: 'context', text, reviewable: rightReviewableSet.has(rNum) },
+        isChanged: false,
+      });
+    }
+    i += 1;
+  }
+
+  return {
+    unified,
+    split,
+    changeRowIndicesUnified: findChangeStarts(unified, (r) => r.kind !== 'context'),
+    changeRowIndicesSplit: findChangeStarts(split, (r) => r.isChanged),
+    totalLines: Math.max(unified.length, split.length),
+    lastLeftLine: maxOldLine,
+    lastRightLine: maxNewLine,
+    patchOnly: true,
   };
 }
 

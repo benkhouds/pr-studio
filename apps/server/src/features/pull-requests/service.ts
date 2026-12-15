@@ -1,3 +1,5 @@
+import { execFile } from 'node:child_process';
+import fs from 'node:fs';
 import {
   ALLOWED_GITHUB_HOST,
   type FileContentPayload,
@@ -9,6 +11,8 @@ import {
 import {
   detectLanguageHint,
   detectLineEnding,
+  isBinaryBuffer,
+  isLfsPointer,
   parsePatchReviewableLines,
 } from '../../integrations/github/patch-parser.js';
 import type {
@@ -17,7 +21,53 @@ import type {
   RawPrSnapshot,
 } from '../../integrations/github/types.js';
 import type { ReviewStore } from '../../persistence/review-store.js';
+import type { ManagedClones } from '../chat/managed-clones.js';
 import { estimatePrSummaryMetrics } from '../review/complexity-scorer.js';
+
+function readLocalGitBlob(
+  gitRoot: string,
+  ref: string,
+  filePath: string,
+): Promise<RawFileContent | null> {
+  if (!gitRoot || !fs.existsSync(gitRoot)) return Promise.resolve(null);
+  return new Promise((resolve) => {
+    execFile(
+      'git',
+      ['--no-pager', '-c', 'core.fsmonitor=false', '-C', gitRoot, 'cat-file', 'blob', `${ref}:${filePath}`],
+      { encoding: 'buffer', maxBuffer: 128 * 1024 * 1024, timeout: 15_000 },
+      (error, stdout) => {
+        if (error || !Buffer.isBuffer(stdout)) {
+          resolve(null);
+          return;
+        }
+        if (isBinaryBuffer(stdout)) {
+          resolve({
+            kind: 'binary',
+            content: null,
+            size: stdout.length,
+            note: 'Binary content detected.',
+          });
+          return;
+        }
+        const text = stdout.toString('utf8');
+        if (isLfsPointer(text)) {
+          resolve({
+            kind: 'lfs',
+            content: null,
+            size: stdout.length,
+            note: 'File is a Git LFS pointer.',
+          });
+          return;
+        }
+        resolve({
+          kind: 'text',
+          content: text,
+          size: stdout.length,
+        });
+      },
+    );
+  });
+}
 
 export interface SearchPullRequestsParams {
   preset?: 'repo' | 'review_requested' | 'team_review' | 'authored' | 'custom';
@@ -36,6 +86,7 @@ export class PullRequestService {
   constructor(
     private readonly github: GitHubGateway,
     private readonly store: ReviewStore,
+    private readonly managedClones?: ManagedClones,
   ) {}
 
   private enrichSummary(item: PullRequestSummary): PullRequestSummary {
@@ -223,7 +274,7 @@ export class PullRequestService {
     filePath: string,
   ): Promise<FileContentPayload> {
     const cached = this.store.getCachedFileContent(snapshotId, filePath);
-    if (cached) {
+    if (cached && cached.baseKind !== 'oversized' && cached.headKind !== 'oversized') {
       return cached;
     }
     const epoch = this.store.getCacheEpoch();
@@ -239,20 +290,27 @@ export class PullRequestService {
     }
 
     const basePath = fileEntry.previousPath ?? fileEntry.path;
+    const localRoots = this.resolveLocalGitRoots(owner, repo);
+
+    const readSide = async (
+      pathAtRef: string,
+      ref: string,
+      blobSha: string | null,
+    ): Promise<RawFileContent> => {
+      for (const root of localRoots) {
+        const local = await readLocalGitBlob(root, ref, pathAtRef);
+        if (local) return local;
+      }
+      return this.github.getFileContent(owner, repo, pathAtRef, ref, blobSha);
+    };
 
     const [baseRaw, headRaw] = await Promise.all([
       fileEntry.status === 'added'
         ? Promise.resolve<RawFileContent>({ kind: 'missing', content: null, size: null })
-        : this.github.getFileContent(owner, repo, basePath, snapshot.mergeBaseSha, null),
+        : readSide(basePath, snapshot.mergeBaseSha, null),
       fileEntry.status === 'removed'
         ? Promise.resolve<RawFileContent>({ kind: 'missing', content: null, size: null })
-        : this.github.getFileContent(
-            owner,
-            repo,
-            fileEntry.path,
-            snapshot.headSha,
-            fileEntry.blobSha,
-          ),
+        : readSide(fileEntry.path, snapshot.headSha, fileEntry.blobSha),
     ]);
 
     const lineEnding = detectLineEnding(headRaw.content ?? baseRaw.content);
@@ -283,6 +341,19 @@ export class PullRequestService {
 
     if (this.store.getCacheEpoch() === epoch) this.store.putCachedFileContent(payload);
     return payload;
+  }
+
+  private resolveLocalGitRoots(owner: string, repo: string): string[] {
+    const repoKey = `${owner}/${repo}`.toLowerCase();
+    const prefs = this.store.getPreferences();
+    const roots: string[] = [];
+    const workspaceRoot = prefs.repositoryWorkspaces[repoKey];
+    if (workspaceRoot) roots.push(workspaceRoot);
+    if (this.managedClones && prefs.managedCloneRepos.includes(repoKey)) {
+      const cloneDir = this.managedClones.dir(owner, repo);
+      if (!roots.includes(cloneDir)) roots.push(cloneDir);
+    }
+    return roots;
   }
 
   toggleFileViewed(

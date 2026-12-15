@@ -27,6 +27,8 @@ describe('PR checkouts', () => {
     git(origin, 'init', '-q');
     write(origin, 'src/Old.cs', 'class Old {}');
     write(origin, 'src/Stay.cs', 'class Stay {}');
+    write(origin, 'packages/shared/src/index.ts', 'export const shared = true;');
+    write(origin, 'src/LargeController.ts', `export const x = "${'a'.repeat(1_200_000)}";`);
     write(origin, 'assets/logo.png', Buffer.alloc(10));
     write(origin, 'data/huge.json', 'x'.repeat(1_100_000));
     write(origin, '.env', 'SECRET=1');
@@ -47,9 +49,18 @@ describe('PR checkouts', () => {
     expect(git(local, 'rev-parse', 'refs/pr-studio/pull/7')).toBe(v1);
     const pool = new PrCheckoutPool(path.join(tmp, 'pool'));
     const first = await pool.lease({ repoKey: 'acme/app', gitRoot: local, prNumber: 7, headSha: v1 });
-    expect(files(first.path)).toEqual(['src/New.cs', 'src/Stay.cs']);
+    expect(files(first.path)).toEqual(['packages/shared/src/index.ts', 'src/LargeController.ts', 'src/New.cs', 'src/Stay.cs']);
     expect(fs.readFileSync(path.join(first.path, 'src/Stay.cs'), 'utf8')).toBe('class Stay {}');
     first.release();
+    const metaPath = `${first.path}.json`;
+    const oldMeta = JSON.parse(fs.readFileSync(metaPath, 'utf8'));
+    delete oldMeta.version;
+    fs.writeFileSync(metaPath, JSON.stringify(oldMeta));
+    fs.rmSync(path.join(first.path, 'packages/shared/src/index.ts'));
+    const refreshedPool = new PrCheckoutPool(path.join(tmp, 'pool'));
+    const refreshed = await refreshedPool.lease({ repoKey: 'acme/app', gitRoot: local, prNumber: 7, headSha: v1 });
+    expect(fs.existsSync(path.join(refreshed.path, 'packages/shared/src/index.ts'))).toBe(true);
+    refreshed.release();
 
     write(origin, 'src/New.cs', 'class New { int Miles; }');
     write(origin, 'src/Added.ts', 'export const a = 1;');
@@ -59,7 +70,7 @@ describe('PR checkouts', () => {
     expect(await ensurePrHeadCommit(local, 7, v2)).toBe(true);
     const second = await pool.lease({ repoKey: 'acme/app', gitRoot: local, prNumber: 7, headSha: v2 });
     expect(second.path).toBe(first.path);
-    expect(files(second.path)).toEqual(['src/Added.ts', 'src/New.cs', 'src/Stay.cs']);
+    expect(files(second.path)).toEqual(['packages/shared/src/index.ts', 'src/Added.ts', 'src/LargeController.ts', 'src/New.cs', 'src/Stay.cs']);
     expect(fs.readFileSync(path.join(second.path, 'src/New.cs'), 'utf8')).toBe('class New { int Miles; }');
     second.release();
 

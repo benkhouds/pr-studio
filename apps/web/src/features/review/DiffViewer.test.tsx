@@ -497,4 +497,140 @@ describe('DiffViewer', () => {
     const resetRight = Number.parseInt((cols[8] as HTMLElement).style.width, 10);
     expect(Math.abs(resetLeft - resetRight)).toBeLessThanOrEqual(1);
   });
+
+  it('keeps large full-file diffs virtualized even with threads, drafts, and an active composer', () => {
+    const lines = Array.from({ length: 900 }, (_, index) => `const value${index} = ${index};`);
+    const changed = [...lines];
+    changed[1] = 'const value1 = 999;';
+    const content = {
+      ...baseContent,
+      baseContent: lines.join('\n'),
+      headContent: changed.join('\n'),
+    };
+    const clientHeightSpy = vi.spyOn(HTMLElement.prototype, 'clientHeight', 'get').mockImplementation(function (this: HTMLElement) {
+      return this.classList.contains('diff-scroll') ? 600 : 0;
+    });
+    const clientWidthSpy = vi.spyOn(HTMLElement.prototype, 'clientWidth', 'get').mockImplementation(function (this: HTMLElement) {
+      return this.classList.contains('diff-scroll') ? 1000 : 0;
+    });
+    try {
+      const { container } = render(
+        <ToastProvider>
+          <DiffViewer
+            fileSummary={baseFile}
+            fileContent={content}
+            isLoading={false}
+            error={null}
+            diffViewMode="split"
+            onChangeDiffViewMode={vi.fn()}
+            fileScopeMode="full"
+            onChangeFileScopeMode={vi.fn()}
+            onToggleViewed={vi.fn()}
+            threads={[
+              {
+                id: 't-1',
+                path: 'src/math.ts',
+                side: 'RIGHT',
+                startSide: null,
+                line: 2,
+                originalLine: 2,
+                startLine: null,
+                isResolved: false,
+                isOutdated: false,
+                comments: [
+                  {
+                    id: 'c-1',
+                    databaseId: 101,
+                    author: 'alice',
+                    body: 'Check this line',
+                    url: 'https://github.com/acme/app/pull/1#discussion_r101',
+                    createdAt: '2026-04-01T00:00:00Z',
+                    updatedAt: '2026-04-01T00:00:00Z',
+                  },
+                ],
+              },
+            ]}
+            drafts={[
+              {
+                id: 'd-1',
+                owner: 'acme',
+                repo: 'app',
+                prNumber: 1,
+                snapshotId: 'snap-1',
+                headSha: 'head',
+                kind: 'inline',
+                path: 'src/math.ts',
+                side: 'RIGHT',
+                startLine: 2,
+                endLine: 2,
+                anchorContext: 'const value1 = 999;',
+                body: 'Local draft note',
+                createdAt: '2026-04-01T00:00:00Z',
+                updatedAt: '2026-04-01T00:00:00Z',
+              },
+            ]}
+            onCreateInlineDraft={vi.fn()}
+            onCreateGeneralDraft={vi.fn()}
+            onUpdateDraft={vi.fn()}
+            onDeleteDraft={vi.fn()}
+            activeCitation={null}
+          />
+        </ToastProvider>,
+      );
+
+      // Still windowed despite existing threads & drafts, and actually renders visible rows
+      const renderedCells = container.querySelectorAll('.diff-code').length;
+      expect(renderedCells).toBeGreaterThan(0);
+      expect(renderedCells).toBeLessThan(400);
+      expect(screen.getByText('Check this line')).toBeInTheDocument();
+      expect(screen.getByText('Local draft note')).toBeInTheDocument();
+
+      // Opening the inline composer also keeps virtualization active
+      fireEvent.click(screen.getByLabelText('Comment on right line 2'));
+      expect(screen.getByPlaceholderText(/Write your review comment/i)).toBeInTheDocument();
+      expect(container.querySelectorAll('.diff-code').length).toBeLessThan(400);
+    } finally {
+      clientHeightSpy.mockRestore();
+      clientWidthSpy.mockRestore();
+    }
+  });
+
+  it('falls back to patch-only diff instead of blocking when full file content is oversized', () => {
+    const oversizedContent: FileContentPayload = {
+      ...baseContent,
+      baseKind: 'oversized',
+      headKind: 'oversized',
+      baseContent: null,
+      headContent: null,
+      baseNote: 'Blob too large',
+      headNote: 'Blob too large',
+    };
+
+    render(
+      <ToastProvider>
+        <DiffViewer
+          fileSummary={baseFile}
+          fileContent={oversizedContent}
+          isLoading={false}
+          error={null}
+          diffViewMode="split"
+          onChangeDiffViewMode={vi.fn()}
+          fileScopeMode="changes"
+          onChangeFileScopeMode={vi.fn()}
+          onToggleViewed={vi.fn()}
+          threads={[]}
+          drafts={[]}
+          onCreateInlineDraft={vi.fn()}
+          onCreateGeneralDraft={vi.fn()}
+          onUpdateDraft={vi.fn()}
+          onDeleteDraft={vi.fn()}
+          activeCitation={null}
+        />
+      </ToastProvider>,
+    );
+
+    expect(screen.getByText(/Showing unified patch hunks only/i)).toBeInTheDocument();
+    expect(screen.queryByText(/File exceeds safe rendering limit/i)).not.toBeInTheDocument();
+    expect(screen.getByLabelText('Comment on right line 2')).toBeInTheDocument();
+  });
 });

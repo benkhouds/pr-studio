@@ -28,6 +28,7 @@ export interface AiCompletionRequest {
   providerOverride?: AiProviderKind;
   modelOverride?: string;
   effort?: ReasoningEffort;
+  requireEffort?: boolean;
   systemPrompt: string;
   userPrompt: string;
   expectJson?: boolean;
@@ -66,6 +67,7 @@ async function executeWithAi(req: AiCompletionRequest): Promise<AiCompletionResu
         userPrompt: req.userPrompt,
         model: req.modelOverride ?? req.aiConfig.model,
         effort: req.effort,
+        requireEffort: req.requireEffort,
         maxAiCredits: req.aiConfig.maxAiCreditsPerCall,
         signal: req.signal,
         readOnlyWorkspace: req.readOnlyWorkspace,

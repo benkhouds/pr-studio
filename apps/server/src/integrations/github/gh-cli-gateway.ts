@@ -37,7 +37,7 @@ export class GhCliGateway implements GitHubGateway {
   private readonly publishTimeoutMs: number;
 
   constructor(options?: GhCliGatewayOptions) {
-    this.maxFileContentBytes = options?.maxFileContentBytes ?? 1_500_000;
+    this.maxFileContentBytes = options?.maxFileContentBytes ?? 0;
     this.commandTimeoutMs = options?.commandTimeoutMs ?? 25_000;
     this.publishTimeoutMs = options?.publishTimeoutMs ?? 30_000;
   }
@@ -52,7 +52,7 @@ export class GhCliGateway implements GitHubGateway {
         args,
         {
           timeout: options?.timeoutMs ?? this.commandTimeoutMs,
-          maxBuffer: 32 * 1024 * 1024,
+          maxBuffer: 128 * 1024 * 1024,
           env: {
             ...process.env,
             GH_PROMPT_DISABLED: '1',
@@ -519,7 +519,7 @@ export class GhCliGateway implements GitHubGateway {
           note: `Submodule pointer (${item.sha ?? 'unknown SHA'})`,
         };
       }
-      if (item.size !== undefined && item.size > this.maxFileContentBytes) {
+      if (this.maxFileContentBytes > 0 && item.size !== undefined && item.size > this.maxFileContentBytes) {
         return {
           kind: 'oversized',
           content: null,
@@ -531,8 +531,8 @@ export class GhCliGateway implements GitHubGateway {
         return decodeBase64Content(item.content, item.size ?? null);
       }
 
-      // Files near 1MB may omit inline content on /contents; fetch via git blob API if within limit.
-      const resolvedBlobSha = item.sha ?? blobSha;
+      // Files over 1MB omit inline content on /contents; fetch via git blob API.
+      const resolvedBlobSha = item.sha ?? blobSha ?? (await this.resolveBlobShaFromParentDir(owner, repo, filePath, ref));
       if (resolvedBlobSha) {
         return await this.getBlobContent(owner, repo, resolvedBlobSha);
       }
@@ -547,7 +547,11 @@ export class GhCliGateway implements GitHubGateway {
       if (error instanceof GitHubGatewayError && error.code === 'NOT_FOUND') {
         return { kind: 'missing', content: null, size: null };
       }
-      if (error instanceof GitHubGatewayError && error.code === 'FORBIDDEN') {
+      // GitHub's /contents endpoint returns 403 ("too_large") for files > 1MB; fall back to git blob API.
+      const isTooLarge =
+        error instanceof GitHubGatewayError &&
+        /too_large|too large|exceeds.*1\s*mb/i.test(error.message);
+      if (error instanceof GitHubGatewayError && error.code === 'FORBIDDEN' && !isTooLarge) {
         return {
           kind: 'inaccessible',
           content: null,
@@ -555,15 +559,53 @@ export class GhCliGateway implements GitHubGateway {
           note: 'Insufficient permissions to read file content at this revision.',
         };
       }
-      // If /contents failed because file > 1MB, try blob fallback
-      if (blobSha) {
+      const fallbackSha =
+        blobSha ?? (await this.resolveBlobShaFromParentDir(owner, repo, filePath, ref).catch(() => null));
+      if (fallbackSha) {
         try {
-          return await this.getBlobContent(owner, repo, blobSha);
-        } catch {
-          // Fall through to rethrow original error
+          return await this.getBlobContent(owner, repo, fallbackSha);
+        } catch (blobError) {
+          if (isTooLarge || (blobError instanceof GitHubGatewayError && /too_large|too large/i.test(blobError.message))) {
+            return {
+              kind: 'oversized',
+              content: null,
+              size: null,
+              note: 'GitHub API refused to return the full blob for this file; showing patch diff if available.',
+            };
+          }
         }
       }
+      if (isTooLarge) {
+        return {
+          kind: 'oversized',
+          content: null,
+          size: null,
+          note: 'File exceeds GitHub /contents API limit and blob fallback was unavailable.',
+        };
+      }
       throw error;
+    }
+  }
+
+  private async resolveBlobShaFromParentDir(
+    owner: string,
+    repo: string,
+    filePath: string,
+    ref: string,
+  ): Promise<string | null> {
+    const normalized = filePath.replace(/^\/+/, '');
+    const slashIdx = normalized.lastIndexOf('/');
+    const parentDir = slashIdx >= 0 ? normalized.slice(0, slashIdx) : '';
+    const baseName = slashIdx >= 0 ? normalized.slice(slashIdx + 1) : normalized;
+    const encodedParent = parentDir ? `/${encodeRepoPath(parentDir)}` : '';
+    const endpoint = `/repos/${encodeSegment(owner)}/${encodeSegment(repo)}/contents${encodedParent}?ref=${encodeURIComponent(ref)}`;
+    try {
+      const listing = await this.apiJson<GhContentsResponse | GhContentsResponse[]>(endpoint);
+      if (!Array.isArray(listing)) return null;
+      const entry = listing.find((item) => item.name === baseName || item.path === normalized);
+      return entry?.sha ?? null;
+    } catch {
+      return null;
     }
   }
 
@@ -584,7 +626,7 @@ export class GhCliGateway implements GitHubGateway {
     const blob = await this.apiJson<{ size?: number; encoding?: string; content?: string }>(
       `/repos/${encodeSegment(owner)}/${encodeSegment(repo)}/git/blobs/${encodeSegment(blobSha)}`,
     );
-    if (blob.size !== undefined && blob.size > this.maxFileContentBytes) {
+    if (this.maxFileContentBytes > 0 && blob.size !== undefined && blob.size > this.maxFileContentBytes) {
       return {
         kind: 'oversized',
         content: null,
@@ -1121,6 +1163,8 @@ interface GhRestPrFile {
 }
 
 interface GhContentsResponse {
+  name?: string;
+  path?: string;
   type?: string;
   size?: number;
   sha?: string;

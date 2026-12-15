@@ -1,4 +1,4 @@
-import { computeFullFileDiff, highlightCodeLine } from './diff-engine';
+import { computeFullFileDiff, computePatchOnlyDiff } from './diff-engine';
 import type { ReviewableLines } from '@pr-studio/contracts';
 
 self.onmessage = (event: MessageEvent<{
@@ -6,25 +6,16 @@ self.onmessage = (event: MessageEvent<{
   baseContent: string | null;
   headContent: string | null;
   reviewableLines: ReviewableLines;
-  languageHint: string;
+  patchOnlyPatch?: string | null;
 }>) => {
-  const { id, baseContent, headContent, reviewableLines, languageHint } = event.data;
+  const { id, baseContent, headContent, reviewableLines, patchOnlyPatch } = event.data;
   try {
-    const result = computeFullFileDiff(baseContent, headContent, reviewableLines);
-    const textLines = new Set<string>();
-    for (const row of result.split) {
-      if (!row.left.segments?.length) textLines.add(row.left.text);
-      if (!row.right.segments?.length) textLines.add(row.right.text);
-    }
-    const highlightedLines: Array<[string, string]> = [];
-    for (const line of textLines) {
-      if (highlightedLines.length >= 20_000) break;
-      highlightedLines.push([line, highlightCodeLine(line, languageHint)]);
-    }
+    const result = patchOnlyPatch
+      ? computePatchOnlyDiff(patchOnlyPatch, reviewableLines)
+      : computeFullFileDiff(baseContent, headContent, reviewableLines);
     self.postMessage({
       id,
       result,
-      highlightedLines,
     });
   } catch (error) {
     self.postMessage({

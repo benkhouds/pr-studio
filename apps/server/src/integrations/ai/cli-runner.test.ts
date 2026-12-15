@@ -1,5 +1,13 @@
 import { describe, expect, it } from 'vitest';
-import { claudeToolArgs, copilotToolArgs, parseCopilotFinalAnswer, parseClaudeOutputJson, parseCopilotUsageJson } from './cli-runner.js';
+import {
+  buildCopilotCliArgs,
+  claudeToolArgs,
+  copilotToolArgs,
+  parseCopilotFinalAnswer,
+  parseClaudeOutputJson,
+  parseCopilotUsageJson,
+  runCopilotCli,
+} from './cli-runner.js';
 
 describe('CLI usage telemetry parsers', () => {
   it('parses Copilot CLI --usage-output-file JSON including nanoAIU credits and per-model breakdown', () => {
@@ -101,5 +109,31 @@ describe('CLI workspace tools', () => {
       event('I will search for Km.', [{ name: 'grep' }]), '{"type":"tool.execution_complete"}',
       event('Narrowing the search.'), event('Answer at `src/A.cs:1`.'), '{"type":"result"}',
     ].join('\n'))).toBe('Answer at `src/A.cs:1`.');
+  });
+
+  it('omits --reasoning-effort when Copilot model is auto or omitted, and includes it for explicit models', () => {
+    const autoArgs = buildCopilotCliArgs({ usageFile: '/tmp/u.json', model: 'auto', effort: 'low' });
+    expect(autoArgs).not.toContain('--model');
+    expect(autoArgs).not.toContain('--reasoning-effort');
+
+    const defaultArgs = buildCopilotCliArgs({ usageFile: '/tmp/u.json', effort: 'low' });
+    expect(defaultArgs).not.toContain('--model');
+    expect(defaultArgs).not.toContain('--reasoning-effort');
+
+    const explicitArgs = buildCopilotCliArgs({
+      usageFile: '/tmp/u.json',
+      model: 'claude-sonnet-4.6',
+      effort: 'low',
+    });
+    expect(explicitArgs).toContain('--model');
+    expect(explicitArgs).toContain('claude-sonnet-4.6');
+    expect(explicitArgs).toContain('--reasoning-effort');
+    expect(explicitArgs).toContain('low');
+  });
+
+  it('rejects explicit effort with Copilot auto instead of silently ignoring it', async () => {
+    await expect(runCopilotCli({
+      systemPrompt: 'review', userPrompt: 'review', model: 'auto', effort: 'high', requireEffort: true,
+    })).rejects.toThrow('Select an explicit Copilot model');
   });
 });

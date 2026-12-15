@@ -11,6 +11,7 @@ export const prWorkspaceTabSchema = z.enum([
   'overview',
   'story',
   'review',
+  'agents',
   'chat',
   'stack',
 ]);

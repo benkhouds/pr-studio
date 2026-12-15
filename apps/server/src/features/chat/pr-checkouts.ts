@@ -4,9 +4,12 @@ import path from 'node:path';
 import { isBinaryAssetFile, matchSecretFile } from '../review/complexity-scorer.js';
 
 const CODE_FILE = /\.(?:cs|csx|vb|fs|ts|tsx|mts|cts|js|jsx|mjs|cjs|vue|svelte|py|java|kt|kts|go|rs|swift|rb|php|scala|c|h|cc|cpp|hpp|m|sql|json|jsonc|xml|xsd|config|csproj|vbproj|fsproj|sln|props|targets|cshtml|razor|aspx|ascx|html|htm|css|scss|less|md|ya?ml|toml|ini|gradle|ps1|psm1|sh|bash|proto|graphql|gql|tf|bicep|dockerfile)$/i;
-const SKIPPED_DIR = /(?:^|\/)(?:node_modules|bower_components|dist|bin|obj|packages|\.nuget|vendor|\.git|\.worktrees)\//i;
-const MAX_FILE_BYTES = 1_000_000;
+const DATA_FILE = /\.(?:json|jsonc|xml|xsd|sql)$/i;
+const SKIPPED_DIR = /(?:^|\/)(?:node_modules|bower_components|dist|bin|obj|\.nuget|vendor|\.git|\.worktrees)\//i;
+const MAX_CODE_FILE_BYTES = 10_000_000;
+const MAX_DATA_FILE_BYTES = 1_000_000;
 const FULL_REBUILD_CHANGES = 6_000;
+const CHECKOUT_FORMAT_VERSION = 2;
 const GIT_SAFE = [
   '-c', 'core.fsmonitor=false', '-c', 'core.hooksPath=/dev/null',
   '-c', 'filter.lfs.smudge=', '-c', 'filter.lfs.process=', '-c', 'filter.lfs.required=false',
@@ -14,9 +17,11 @@ const GIT_SAFE = [
 
 export class PrCheckoutUnavailableError extends Error {}
 
-export const isCheckoutFile = (file: string, size?: number) =>
-  (CODE_FILE.test(file) || /(?:^|\/)Dockerfile$/i.test(file)) && !SKIPPED_DIR.test(file) && !/\.min\.(?:js|css)$/i.test(file)
-  && !matchSecretFile(file) && !isBinaryAssetFile(file) && (size === undefined || size <= MAX_FILE_BYTES);
+export const isCheckoutFile = (file: string, size?: number) => {
+  const maxBytes = DATA_FILE.test(file) ? MAX_DATA_FILE_BYTES : MAX_CODE_FILE_BYTES;
+  return (CODE_FILE.test(file) || /(?:^|\/)Dockerfile$/i.test(file)) && !SKIPPED_DIR.test(file) && !/\.min\.(?:js|css)$/i.test(file)
+    && !matchSecretFile(file) && !isBinaryAssetFile(file) && (size === undefined || size <= maxBytes);
+};
 
 export function runGit(root: string, args: string[], opts: {
   env?: NodeJS.ProcessEnv; input?: string; signal?: AbortSignal; timeoutMs?: number;
@@ -193,11 +198,12 @@ export class PrCheckoutPool {
         for (const name of names) {
           const id = Number(/^slot-(\d+)\.json$/.exec(name)?.[1]);
           if (!Number.isInteger(id) || id >= this.maxSlots) continue;
-          const meta = JSON.parse(await readFile(path.join(root, name), 'utf8').catch(() => '{}')) as { headSha?: string; prNumber?: number };
+          const meta = JSON.parse(await readFile(path.join(root, name), 'utf8').catch(() => '{}')) as { headSha?: string; prNumber?: number; version?: number };
           if (!meta.headSha || state.slots.some(slot => slot.id === id)) continue;
           state.slots.push({
             id, dir: path.join(root, `slot-${id}`), indexFile: path.join(root, `slot-${id}.index`),
-            metaFile: path.join(root, name), headSha: meta.headSha, prNumber: meta.prNumber ?? null, busy: false, lastUsed: 0,
+            metaFile: path.join(root, name), headSha: meta.version === CHECKOUT_FORMAT_VERSION ? meta.headSha : null,
+            prNumber: meta.prNumber ?? null, busy: false, lastUsed: 0,
           });
         }
       })();
@@ -276,7 +282,7 @@ export class PrCheckoutPool {
           env, input: `${files.join('\0')}\0`, signal, timeoutMs: 600_000,
         });
       }
-      await writeFile(slot.metaFile, JSON.stringify({ headSha, prNumber: slot.prNumber, gitRoot, updatedAt: new Date().toISOString() }));
+      await writeFile(slot.metaFile, JSON.stringify({ version: CHECKOUT_FORMAT_VERSION, headSha, prNumber: slot.prNumber, gitRoot, updatedAt: new Date().toISOString() }));
       slot.headSha = headSha;
     } catch (error) {
       await rm(slot.dir, { recursive: true, force: true });
